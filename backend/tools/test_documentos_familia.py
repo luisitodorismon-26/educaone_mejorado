@@ -257,7 +257,7 @@ check('sin documentos todavía', all(e['documento'] is None for e in L.values())
 
 # ═════════ 2. Permisos y aislamiento ═════════
 print('\n2. Permisos y aislamiento')
-for u, nombre in ((PROF, 'profesor'), (SECRE, 'secretaría'), (PSI, 'psicología')):
+for u, nombre in ((PROF, 'profesor'), (PSI, 'psicología')):
     check('%s no puede listar ni preparar (403)' % nombre,
           listar(u).status_code == 403 and preparar(u, [ESTS[0].id]).status_code == 403)
 check('coordinación de Primaria no puede en un curso de Secundaria (403)',
@@ -554,6 +554,18 @@ out = subprocess.run([sys.executable, '-c', hijo, BK, ruta(url_v3), u_luis], env
 partes = (out.stdout.strip().splitlines() or [''])[-1].split()
 check('otro proceso (reinicio, con migración del arranque) abre el mismo documento',
       len(partes) == 3 and partes[0] == '200' and partes[1] == sha_v3 and partes[2] == '410', (out.stdout[-300:], out.stderr[-800:]))
+
+# Secretaría: compartir sin ampliar los permisos de modificación académica.
+check('secretaría puede consultar familias', listar(SECRE).status_code == 200)
+rsec = preparar(SECRE, [ESTS[0].id])
+check('secretaría puede preparar el reporte', rsec.status_code in (200, 201), rsec.text)
+check('secretaría puede consultar notas del período', client.get('/api/calificaciones/por-periodo', params={'curso_id': CUR.id, 'periodo': 1}, headers=H(SECRE)).status_code == 200)
+check('secretaría puede descargar tabla PDF', client.get('/api/calificaciones/por-periodo/pdf', params={'curso_id': CUR.id, 'periodo': 1}, headers=H(SECRE)).status_code == 200)
+sec_id = rsec.json()['estudiantes'][0]['documento']['id']
+check('secretaría puede registrar apertura WhatsApp', client.post('/api/documentos-familia/%d/whatsapp' % sec_id, json={'contacto_rol': 'madre'}, headers=H(SECRE)).status_code == 200)
+check('secretaría puede preparar una versión actualizada', client.post('/api/documentos-familia/%d/version' % sec_id, headers=H(SECRE)).status_code == 200)
+check('secretaría no puede anular enlaces', client.post('/api/documentos-familia/%d/anular' % doc_luis, headers=H(SECRE)).status_code == 403)
+check('secretaría no puede preparar curso de otro colegio', preparar(SECRE, [ESTS[0].id], curso=CUR2).status_code == 404)
 
 # ═════════ Resumen ═════════
 ok = sum(1 for _, b in RES if b)

@@ -150,7 +150,7 @@ export const AppRouter = () => {
         } />
         
         <Route path="/calificaciones-general" element={
-          <ProtectedRoute roles={['direccion', 'coordinador']}><MainLayout><CalificacionesGeneralPage /></MainLayout></ProtectedRoute>
+          <ProtectedRoute roles={['direccion', 'coordinador', 'secretaria']}><MainLayout><CalificacionesGeneralPage /></MainLayout></ProtectedRoute>
         } />
         
         <Route path="/cuadro-honor" element={

@@ -362,8 +362,8 @@ rl = client.get('/api/documentos-familia/estudiante/%d/versiones' % RET.id, head
 VR = rl.json().get('versiones', [])
 check('su historial sigue accesible por estudiante (200, con su versión activa)',
       rl.status_code == 200 and len(VR) == 1 and VR[0]['estado'] == 'activo', (rl.status_code, VR))
-check('secretaría (ve la ficha) no ve este historial (403)',
-      client.get('/api/documentos-familia/estudiante/%d/versiones' % RET.id, headers=H(SECRE)).status_code == 403)
+check('secretaría puede consultar el historial (200)',
+      client.get('/api/documentos-familia/estudiante/%d/versiones' % RET.id, headers=H(SECRE)).status_code == 200)
 check('profesor: 403 · otro colegio: 404 · Primaria: 403', (
     client.get('/api/documentos-familia/estudiante/%d/versiones' % RET.id, headers=H(PROF)).status_code,
     client.get('/api/documentos-familia/estudiante/%d/versiones' % RET.id, headers=H(DIR2)).status_code,

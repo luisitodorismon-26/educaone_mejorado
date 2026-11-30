@@ -154,7 +154,7 @@ const ficha = leer('pages/estudiantes/EstudiantesPage.tsx');
 prueba('lista de versiones con fecha y «Anular enlace» (también años anteriores); anular no borra el PDF', () => {
   contiene(historial, '/documentos-familia/estudiante/${estudianteId}/versiones');
   contiene(historial, "textoAbrir = 'Versiones y enlaces anteriores'");
-  contiene(historial, "{v.estado !== 'anulado' && (");
+  contiene(historial, "{puedeAnular && v.estado !== 'anulado' && (");
   contiene(historial, 'Preparado el {fecha(v.fecha_preparado)}');
   contiene(historial, 'Anular no borra el PDF');
   contiene(historial, '/documentos-familia/${v.id}/anular');
@@ -165,9 +165,9 @@ prueba('el panel reutiliza el historial compartido (sin copia propia)', () => {
   contiene(panel, '<HistorialEnlacesFamilia key={familia.estudiante_id}');
   noContiene(panel, '/versiones`');
 });
-prueba('ficha del estudiante: historial para dirección y coordinación (los mismos permisos del endpoint)', () => {
+prueba('ficha del estudiante: historial para dirección, coordinación y secretaría', () => {
   contiene(ficha, "import { HistorialEnlacesFamilia } from '../../components/HistorialEnlacesFamilia';");
-  contiene(ficha, "const canVerEnlacesFamilia = user?.role === 'direccion' || user?.role === 'coordinador';");
+  contiene(ficha, "const canVerEnlacesFamilia = user?.role === 'direccion' || user?.role === 'coordinador' || user?.role === 'secretaria';");
   contiene(ficha, '{canVerEnlacesFamilia && (');
   contiene(ficha, '<HistorialEnlacesFamilia key={showDetalle.id} estudianteId={showDetalle.id}');
 });
