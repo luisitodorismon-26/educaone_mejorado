@@ -23050,7 +23050,7 @@ async def get_tarjetas_notas_periodo(request: Request, db: Session = Depends(get
 
 
 @app.get("/api/calificaciones/por-periodo/pdf")
-async def get_calificaciones_por_periodo_pdf(request: Request, db: Session = Depends(get_db), current_user: Usuario = Depends(RolesRequired('direccion', 'coordinador'))):
+async def get_calificaciones_por_periodo_pdf(request: Request, db: Session = Depends(get_db), current_user: Usuario = Depends(RolesRequired('direccion', 'coordinador', 'secretaria'))):
     """Generar PDF con notas de un período para un curso"""
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import letter, landscape
@@ -30308,7 +30308,7 @@ _FAMDOC_SEM = _famdoc_threading.BoundedSemaphore(
     max(1, int(os.environ.get('DOC_FAMILIA_GENERACIONES_SIMULTANEAS', '2'))))
 _FAMDOC_ESPERA_SEG = float(os.environ.get('DOC_FAMILIA_ESPERA_SEG', '25'))
 _FAMDOC_MAX_POR_PETICION = 60
-_FAMDOC_ROLES = ('direccion', 'coordinador')
+_FAMDOC_ROLES = ('direccion', 'coordinador', 'secretaria')
 
 
 def _famdoc_url(doc):
@@ -30682,7 +30682,7 @@ def famdoc_nueva_version(doc_id: int, request: Request, db: Session = Depends(ge
 
 @app.post("/api/documentos-familia/{doc_id}/anular")
 async def famdoc_anular(doc_id: int, request: Request, db: Session = Depends(get_db),
-                        current_user: Usuario = Depends(RolesRequired(*_FAMDOC_ROLES))):
+                        current_user: Usuario = Depends(RolesRequired('direccion', 'coordinador'))):
     """Anula el enlace: deja de abrir el documento. Idempotente."""
     doc, err = _famdoc_doc_o_404(db, current_user, doc_id)
     if err:

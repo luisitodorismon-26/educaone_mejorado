@@ -126,7 +126,7 @@ export const EstudiantesPage = () => {
   const [eliminando, setEliminando] = useState(false);
   const canEliminarPorError = user?.role === 'direccion';
   // FAM-DOC-1 · historial de enlaces compartidos con la familia: los mismos roles que lo preparan.
-  const canVerEnlacesFamilia = user?.role === 'direccion' || user?.role === 'coordinador';
+  const canVerEnlacesFamilia = user?.role === 'direccion' || user?.role === 'coordinador' || user?.role === 'secretaria';
   // ENT-A · boletines y notas de retirados sin reactivarlos.
   const navigate = useNavigate();
   const [permisoPara, setPermisoPara] = useState<Estudiante | null>(null);

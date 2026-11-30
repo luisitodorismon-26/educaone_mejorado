@@ -1,3 +1,4 @@
+import { useAuth } from '../../context/AuthContext';
 import { useEffect, useRef, useState } from 'react';
 import { X, Users, Mail, MessageCircle, User, ArrowRight, Info, AlertTriangle, RefreshCw, Ban, Loader2, ExternalLink } from 'lucide-react';
 import api from '../../services/api';
@@ -26,6 +27,8 @@ const IconoWhatsApp = ({ size = 20 }: { size?: number }) => (
 );
 
 export const CompartirFamiliasPanel = ({ cursoId, periodo, estudianteIds, onCerrar }: Props) => {
+  const { user } = useAuth();
+  const puedeAnular = user?.role === 'direccion' || user?.role === 'coordinador';
   const [familias, setFamilias] = useState<FamiliaEstado[]>([]);
   const [meta, setMeta] = useState<{ colegio: string; ano: string } | null>(null);
   const [preparando, setPreparando] = useState(true);
@@ -330,7 +333,7 @@ export const CompartirFamiliasPanel = ({ cursoId, periodo, estudianteIds, onCerr
                       <p>{textoVisitas(familia.documento)}</p>
                       <div className="flex flex-wrap gap-x-4 gap-y-1">
                         {url && <a href={url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-blue-700 hover:underline"><ExternalLink size={12} /> Ver lo que recibe la familia</a>}
-                        <button onClick={() => anular(familia.documento!.id, 'actual')} disabled={accion !== null} className="inline-flex items-center gap-1 text-red-700 hover:underline disabled:opacity-50"><Ban size={12} /> Anular enlace</button>
+                        {puedeAnular && <button onClick={() => anular(familia.documento!.id, 'actual')} disabled={accion !== null} className="inline-flex items-center gap-1 text-red-700 hover:underline disabled:opacity-50"><Ban size={12} /> Anular enlace</button>}
                       </div>
                     </div>
                   )}

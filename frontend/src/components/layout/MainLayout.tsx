@@ -281,7 +281,7 @@ export const MainLayout = ({ children }: MainLayoutProps) => {
 
     // ─── ACADÉMICO ───
     { path: '/academico', label: 'Calificaciones', icon: BookOpen, roles: ['direccion', 'coordinador', 'profesor'], section: 'Académico' },
-    { path: '/calificaciones-general', label: 'Notas por Período', icon: BarChart3, roles: ['direccion', 'coordinador'], section: 'Académico' },
+    { path: '/calificaciones-general', label: 'Notas por Período', icon: BarChart3, roles: ['direccion', 'coordinador', 'secretaria'], section: 'Académico' },
     { path: '/cuadro-honor', label: 'Cuadro de Honor', icon: Award, roles: ['direccion', 'coordinador', 'secretaria'], section: 'Académico' },
     { path: '/recuperaciones-primaria', label: 'Recuperaciones (Primaria)', icon: AlertTriangle, roles: ['direccion', 'coordinador', 'profesor'], section: 'Académico', nivel: 'primaria' },
     { path: '/evaluaciones-extra', label: 'Evaluaciones Extra', icon: AlertTriangle, roles: ['direccion', 'coordinador', 'profesor'], section: 'Académico', nivel: 'secundaria' },

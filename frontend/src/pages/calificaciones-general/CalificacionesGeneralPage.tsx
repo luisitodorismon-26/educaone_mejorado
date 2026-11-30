@@ -202,7 +202,7 @@ export const CalificacionesGeneralPage = () => {
     return { avg: avg.toFixed(1), aprobados: proms.filter(p => p >= 70).length, reprobados: proms.filter(p => p < 70).length, max: Math.max(...proms).toFixed(1), min: Math.min(...proms).toFixed(1) };
   })();
 
-  if (user?.role !== 'direccion' && user?.role !== 'coordinador') {
+  if (user?.role !== 'direccion' && user?.role !== 'coordinador' && user?.role !== 'secretaria') {
     return (<div className="p-8 text-center"><div className="text-6xl mb-4">🔒</div><h2 className="text-xl font-bold text-gray-800">Acceso Restringido</h2></div>);
   }
 

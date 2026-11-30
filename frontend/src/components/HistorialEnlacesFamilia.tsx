@@ -1,3 +1,4 @@
+import { useAuth } from '../context/AuthContext';
 import { useEffect, useRef, useState } from 'react';
 import { Ban, Loader2 } from 'lucide-react';
 import api from '../services/api';
@@ -10,8 +11,8 @@ import { mensajeDeError } from '../utils/errorServidor';
  *
  * Lo usan el panel «Compartir reportes» (Notas por período) y la ficha del
  * estudiante. Lee `GET /api/documentos-familia/estudiante/{id}/versiones` y anula
- * con `POST /api/documentos-familia/{id}/anular`: mismos permisos que el panel
- * (dirección y coordinación, por colegio y división). Anular no borra el PDF.
+ * con `POST /api/documentos-familia/{id}/anular`. Secretaría puede consultar;
+ * solo dirección y coordinación pueden anular. Anular no borra el PDF.
  */
 export interface VersionDoc {
   id: number; ano: string | null; periodo: number; version: number;
@@ -38,6 +39,8 @@ interface Props {
 
 export const HistorialEnlacesFamilia = ({ estudianteId, nombre, textoAbrir = 'Versiones y enlaces anteriores',
   abiertaAlInicio = false, recarga = 0, onAnulado }: Props) => {
+  const { user } = useAuth();
+  const puedeAnular = user?.role === 'direccion' || user?.role === 'coordinador';
   const [abierta, setAbierta] = useState(abiertaAlInicio);
   const [lista, setLista] = useState<VersionDoc[] | null>(null);
   const [error, setError] = useState('');
@@ -107,7 +110,7 @@ export const HistorialEnlacesFamilia = ({ estudianteId, nombre, textoAbrir = 'Ve
                 <p className="text-gray-900">{v.ano || '—'} · Período {v.periodo} · versión {v.version}</p>
                 <p className="text-xs text-gray-500">Preparado el {fecha(v.fecha_preparado)} · {ESTADO_VERSION[v.estado]}{v.estado === 'anulado' ? ` el ${fecha(v.fecha_anulado)}` : ''}</p>
               </div>
-              {v.estado !== 'anulado' && (
+              {puedeAnular && v.estado !== 'anulado' && (
                 <button onClick={() => anular(v)} disabled={anulando !== null}
                   className="inline-flex items-center gap-1 text-xs font-semibold text-red-700 hover:underline disabled:opacity-50 shrink-0">
                   <Ban size={12} /> {anulando === v.id ? 'Anulando…' : 'Anular enlace'}
