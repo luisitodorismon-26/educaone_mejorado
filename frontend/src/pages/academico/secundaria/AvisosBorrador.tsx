@@ -22,18 +22,19 @@ const txt = (v: number | null | undefined) => (v === null || v === undefined ? '
 export const AvisosBorrador: React.FC<Props> = ({ borrador, nombreDe, onResultado }) => {
   const [trabajando, setTrabajando] = useState(false);
   if (!borrador.activo) return null;
-  const { pendiente, almacen, otraPestana, conflictos, desaparecidas } = borrador;
+  const { pendiente, almacen, otraPestana, conflictos, desaparecidas, divergentes } = borrador;
 
   const recuperar = async () => {
     setTrabajando(true);
     try {
       const r = await borrador.recuperar();
-      if (!r.ok) { onResultado({ tipo: 'error', texto: r.error }); return; }
+      if (!r.ok) { onResultado({ tipo: r.cancelada ? 'warning' : 'error', texto: r.error }); return; }
       const partes = [`Borrador recuperado: ${r.recuperadas} casilla(s) en pantalla, SIN guardar. Revíselas y pulse «Guardar» para publicarlas.`];
       if (r.yaEnServidor) partes.push(`${r.yaEnServidor} ya estaban guardadas en el servidor con ese valor.`);
       if (r.conflictos) partes.push(`${r.conflictos} cambiaron en el servidor desde que las escribió: vea «Conflictos».`);
       if (r.desaparecidas) partes.push(`${r.desaparecidas} son de estudiantes que ya no están en esta lista.`);
-      onResultado({ tipo: r.conflictos || r.desaparecidas ? 'warning' : 'success', texto: partes.join(' ') });
+      if (r.divergentes) partes.push(`${r.divergentes} tienen valores distintos en borradores de dos pestañas: elija cuál usar.`);
+      onResultado({ tipo: r.conflictos || r.desaparecidas || r.divergentes ? 'warning' : 'success', texto: partes.join(' ') });
     } finally {
       setTrabajando(false);
     }
@@ -45,7 +46,8 @@ export const AvisosBorrador: React.FC<Props> = ({ borrador, nombreDe, onResultad
         <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="alert" data-borrador-pendiente>
           <p className="font-semibold">Hay un borrador de notas sin guardar en este navegador</p>
           <p className="mt-0.5">
-            {Object.keys(pendiente.entradas).length} casilla(s) escritas{pendiente.actualizado ? ` (última vez: ${fecha(pendiente.actualizado)})` : ''}.
+            {pendiente.casillas.length} casilla(s) escritas{pendiente.actualizado ? ` (última vez: ${fecha(pendiente.actualizado)})` : ''}
+            {pendiente.pestanas > 1 ? `, en ${pendiente.pestanas} borradores de distintas pestañas o visitas` : ''}.
             No se han publicado. Al recuperarlo se comparan con el servidor y se ponen en pantalla para que usted decida si las guarda.
           </p>
           <p className="mt-0.5 text-xs">Mientras no decida, las casillas quedan bloqueadas para no mezclar lo nuevo con el borrador.</p>
@@ -83,8 +85,9 @@ export const AvisosBorrador: React.FC<Props> = ({ borrador, nombreDe, onResultad
         <div className="rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-900" role="alert" data-borrador-otra-pestana>
           <p className="font-semibold">Estas mismas notas se están editando en otra pestaña o ventana.</p>
           <p className="mt-0.5">
-            Para no mezclar los dos borradores, esta pestaña dejó de guardar el suyo. Lo escrito aquí sigue en pantalla:
-            guárdelo o trabaje en una sola pestaña. Al guardar se vuelve a comparar con el servidor.
+            Cada pestaña conserva su propio borrador (ninguna borra lo de la otra); al volver se ofrecerán juntos y, si una
+            casilla tiene valores distintos, podrá elegir. Para evitar confusiones, trabaje en una sola pestaña.
+            Al guardar se vuelve a comparar con el servidor.
           </p>
         </div>
       )}
@@ -130,6 +133,32 @@ export const AvisosBorrador: React.FC<Props> = ({ borrador, nombreDe, onResultad
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {divergentes.length > 0 && (
+        <div className="rounded-lg border border-orange-300 bg-orange-50 px-4 py-3 text-sm text-orange-950" data-borrador-divergentes>
+          <p className="font-semibold">Casillas con valores distintos en borradores de dos pestañas</p>
+          <p className="mt-0.5 text-xs">Se conservan todos hasta que elija. El elegido se compara con el servidor y queda en pantalla SIN guardar.</p>
+          <ul className="mt-1 space-y-1">
+            {divergentes.map(d => {
+              const o0 = d.opciones[0];
+              return (
+                <li key={d.clave} className="flex flex-wrap items-center gap-2" data-divergente={d.clave}>
+                  <span>{nombreDe(o0.est)} · {nombreCasilla(o0.comp, o0.campo)}:</span>
+                  {d.opciones.map((o, i) => (
+                    <button key={i} type="button" data-divergente-opcion={i}
+                      className="rounded border border-orange-400 bg-white px-2 py-0.5 text-xs hover:bg-orange-100"
+                      onClick={() => borrador.elegirDivergente(d.clave, i)}>
+                      Usar {txt(o.valor)}{o.editado ? ` (${fecha(o.editado)})` : ''}
+                    </button>
+                  ))}
+                  <button type="button" data-divergente-ninguno className="rounded border border-gray-400 bg-white px-2 py-0.5 text-xs hover:bg-gray-100"
+                    onClick={() => borrador.elegirDivergente(d.clave, null)}>Ninguno</button>
+                </li>
+              );
+            })}
+          </ul>
         </div>
       )}
 

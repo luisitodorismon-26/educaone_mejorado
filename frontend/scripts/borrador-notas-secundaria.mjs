@@ -17,11 +17,12 @@
  *   cd frontend && node scripts/borrador-notas-secundaria.mjs
  */
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { build } from 'esbuild';
 
 const aqui = dirname(fileURLToPath(import.meta.url));
-const SRC = join(aqui, '..', 'src');
+// EO_SRC: otra copia de src (p. ej. mutada) para comprobar que las pruebas detectan el fallo.
+const SRC = process.env.EO_SRC ? resolve(process.env.EO_SRC) : join(aqui, '..', 'src');
 
 let ok = 0; const fallos = [];
 const prueba = async (nombre, fn) => {
@@ -89,12 +90,15 @@ export function montar(Comp, props) {
 
 // ───────────── Servidor simulado (api) ─────────────
 const API = `
-export const servidor = { red: true, ano: 'S-2026', filas: () => [], post: () => ({ data: {} }), gets: 0, posts: [] };
+export const servidor = { red: true, ano: 'S-2026', filas: () => [], post: () => ({ data: {} }), gets: 0, posts: [],
+  retenerGet: false, colaGet: [] };
 const sinRed = () => Object.assign(new Error('Network Error'), { isAxiosError: true });
 const api = {
   get: async (url) => {
     servidor.gets++;
-    await null;
+    // Con retenerGet, la respuesta espera a que la prueba la suelte (colaGet[i].soltar()).
+    if (servidor.retenerGet) await new Promise((soltar) => servidor.colaGet.push({ url, soltar }));
+    else await null;
     if (!servidor.red) throw sinRed();
     return { data: { calificaciones: servidor.filas(), ano_escolar: servidor.ano,
       periodos_cerrados: { p1: false, p2: false, p3: false, p4: false } } };
@@ -143,10 +147,21 @@ const M = await import('data:text/javascript;base64,' + Buffer.from(res.outputFi
 const { B, servidor } = M;
 
 // ───────────── Navegador simulado: almacenamiento compartido entre pestañas ─────────────
-const mundo = { datos: new Map(), lleno: false, bloqueado: false, ventanas: [] };
+const mundo = { datos: new Map(), lleno: false, bloqueado: false, ventanas: [], eventos: [] };
+// Como el navegador: el evento `storage` llega a las OTRAS pestañas, DESPUÉS.
+// Para que las pruebas sean deterministas, los eventos se encolan y solo se
+// entregan cuando la prueba llama a entregarEventos() (esperar() lo hace).
 const avisar = (origen, key, oldValue, newValue) => {
-  // Como el navegador: el evento llega a las OTRAS pestañas, después.
-  for (const w of mundo.ventanas) if (w !== origen) setImmediate(() => { for (const f of [...w.oyentes]) f({ key, oldValue, newValue }); });
+  for (const w of mundo.ventanas) if (w !== origen) mundo.eventos.push({ w, ev: { key, oldValue, newValue } });
+};
+const entregarEventos = () => {
+  const previa = ventanaActual;
+  while (mundo.eventos.length) {
+    const { w, ev } = mundo.eventos.shift();
+    ventanaActual = w;                    // el oyente corre en SU pestaña
+    for (const f of [...w.oyentes]) f(ev);
+  }
+  ventanaActual = previa;
 };
 const crearVentana = (nombre) => {
   const v = { nombre, oyentes: new Set(), confirmar: true, confirms: [] };
@@ -160,6 +175,8 @@ const crearVentana = (nombre) => {
       const viejo = almacen.getItem(k); mundo.datos.set(k, String(val)); avisar(v, k, viejo, String(val));
     },
     removeItem: (k) => { if (!mundo.datos.has(k)) return; const viejo = mundo.datos.get(k); mundo.datos.delete(k); avisar(v, k, viejo, null); },
+    get length() { return mundo.datos.size; },
+    key: (i) => [...mundo.datos.keys()][i] ?? null,
   };
   Object.defineProperty(v, 'localStorage', { get: () => { if (mundo.bloqueado) throw new Error('SecurityError: access denied'); return almacen; } });
   mundo.ventanas.push(v);
@@ -207,7 +224,8 @@ servidor.post = (body) => {
 const otraSesion = (est, comp, campo, v) => notas.set(`${est}|${comp}|${campo}`, v);
 
 const reiniciar = () => {
-  mundo.datos.clear(); mundo.lleno = false; mundo.bloqueado = false; mundo.ventanas.length = 0;
+  mundo.datos.clear(); mundo.lleno = false; mundo.bloqueado = false; mundo.ventanas.length = 0; mundo.eventos.length = 0;
+  servidor.retenerGet = false; servidor.colaGet.length = 0;
   notas.clear(); cerrados = new Set(); rechazar = new Set(); guardarYPerderRespuesta = false; alumnos = ALUMNOS;
   servidor.red = true; servidor.ano = 'S-2026'; servidor.gets = 0; servidor.posts.length = 0;
   // Notas ya publicadas (sintéticas).
@@ -216,10 +234,20 @@ const reiniciar = () => {
 
 const CTX = { colegioId: 7, usuarioId: 501, ano: 'S-2026', cursoId: 31, asignaturaId: 9 };
 const clave = (c = CTX) => B.claveAlmacen(c);
-const guardado = (c = CTX) => { const s = mundo.datos.get(clave(c)); return s ? JSON.parse(s) : null; };
+/** Claves del contexto en el almacenamiento (una por pestaña/visita). */
+const clavesDe = (c = CTX) => [...mundo.datos.keys()].filter(k => B.esClaveDelContexto(k, c)).sort();
+/** Unión de TODOS los borradores del contexto (lo recuperable). Casillas con
+ *  valores distintos aparecen en `divergentes`. */
+const guardado = (c = CTX) => {
+  const ks = clavesDe(c);
+  if (!ks.length) return null;
+  const m = B.combinar(ks.map(k => ({ clave: k, crudo: mundo.datos.get(k), borrador: B.interpretarBorrador(mundo.datos.get(k), c) })).filter(x => x.borrador));
+  return { entradas: Object.fromEntries(m.unicas.map(e => [B.claveCasilla(e.est, e.comp, e.campo), e])),
+    divergentes: Object.fromEntries(m.divergentes.map(d => [d.clave, d.opciones.map(o => o.valor)])), claves: ks };
+};
 
 // ───────────── Utilidades del árbol ─────────────
-const esperar = async () => { for (let i = 0; i < 25; i++) await new Promise(r => setImmediate(r)); };
+const esperar = async () => { for (let i = 0; i < 25; i++) { entregarEventos(); await new Promise(r => setImmediate(r)); } entregarEventos(); };
 const nodos = (n, out = []) => {
   if (!n || typeof n !== 'object') return out;
   if (Array.isArray(n)) { n.forEach(x => nodos(x, out)); return out; }
@@ -237,6 +265,8 @@ const montarVista = (Comp, ventana, { ctx = CTX, puedeEditar = true } = {}) => {
     onReload: async () => { vista.inst.actualizar({ estudiantes: filas() }); },
   });
   vista.Comp = Comp;
+  const desmontar = vista.inst.desmontar;
+  vista.inst.desmontar = () => { usar(ventana); desmontar(); };
   return vista;
 };
 const pintar = (v) => { usar(v.ventana); v.inst.render(); return v.inst.arbol; };
@@ -312,8 +342,9 @@ await prueba('lo escrito se copia al borrador con su base; la clave separa coleg
   const v = montarVista(PER, crearVentana('A'));
   escribirPeriodo(v, 101, 1, 'p', 88);
   escribirPeriodo(v, 102, 3, 'p', 71);
-  const k = clave();
-  igual(k, 'educaone:borrador-notas:v1:col7:usr501:anoS-2026:cur31:asig9', 'clave');
+  igual(clave(), 'educaone:borrador-notas:v1:col7:usr501:anoS-2026:cur31:asig9', 'clave base');
+  igual(clavesDe().length, 1, 'una sola clave (la de esta vista)');
+  si(/^educaone:borrador-notas:v1:col7:usr501:anoS-2026:cur31:asig9:pes[a-z0-9]+$/.test(clavesDe()[0]), clavesDe()[0]);
   const g = guardado();
   si(g, 'no hay borrador');
   igual(Object.keys(g.entradas).sort(), ['101|1|p1', '102|3|p1'], 'casillas');
@@ -347,7 +378,7 @@ await prueba('recarga: se ofrece Recuperar/Descartar; nada se pone en pantalla n
   const gets = servidor.gets;
   v = montarVista(PER, w);                  // volver
   const b = borradorDe(v);
-  si(b.pendiente && Object.keys(b.pendiente.entradas).length === 1, 'debe ofrecer el borrador');
+  si(b.pendiente && b.pendiente.casillas.length === 1, 'debe ofrecer el borrador');
   const c = celdaPeriodo(v, 101, 1, 'p');
   igual(c.props.value, 80, 'en pantalla está lo del servidor, no el borrador');
   si(c.props.disabled, 'las casillas quedan bloqueadas mientras no se decide');
@@ -424,7 +455,7 @@ await prueba('cambio de curso: el borrador de otro curso no aparece; al volver, 
   si(guardado(CTX2) && guardado().entradas['101|1|p1'], 'dos borradores separados');
   v.inst.desmontar();
   v = montarVista(PER, w);
-  igual(Object.keys(borradorDe(v).pendiente.entradas), ['101|1|p1'], 'vuelve el del curso 31');
+  igual(borradorDe(v).pendiente.casillas, ['101|1|p1'], 'vuelve el del curso 31');
 });
 
 await prueba('otra asignatura u otro año escolar: borradores separados', async () => {
@@ -496,31 +527,31 @@ await prueba('B abre con A editando: B ofrece el borrador y lo actualiza mientra
   const A = montarVista(PER, crearVentana('A'));
   escribirPeriodo(A, 101, 1, 'p', 88);
   const Bv = montarVista(PER, crearVentana('B'));
-  igual(Object.keys(borradorDe(Bv).pendiente.entradas), ['101|1|p1'], 'B lo ofrece');
+  igual(borradorDe(Bv).pendiente.casillas, ['101|1|p1'], 'B lo ofrece');
   escribirPeriodo(A, 102, 1, 'p', 69);
   await esperar();
-  igual(Object.keys(borradorDe(Bv).pendiente.entradas).sort(), ['101|1|p1', '102|1|p1'], 'B ve lo último');
+  igual(borradorDe(Bv).pendiente.casillas, ['101|1|p1', '102|1|p1'], 'B ve lo último');
   si(!borradorDe(A).otraPestana, 'A aún no recibe aviso');
 });
 
-await prueba('B recupera: A deja de escribir el borrador y lo advierte; nada se mezcla ni se pierde de la pantalla de A', async () => {
+await prueba('B recupera: A lo advierte y SIGUE conservando lo suyo; nada se pierde', async () => {
   reiniciar();
   const A = montarVista(PER, crearVentana('A'));
   escribirPeriodo(A, 101, 1, 'p', 88);
   const Bv = montarVista(PER, crearVentana('B'));
-  await pulsarAviso(Bv, 'Recuperar borrador');
+  await pulsarAviso(Bv, 'Recuperar borrador');   // B absorbe la clave de A; A la vuelve a escribir
   escribirPeriodo(Bv, 103, 1, 'p', 91);
   await esperar();
   const bA = borradorDe(A);
   si(bA.otraPestana, 'A debe mostrar el aviso de otra pestaña');
-  si(!bA.persistible && A.edicion.borrador === false, 'A ya no promete borrador');
+  si(bA.persistible && A.edicion.borrador === true, 'A sigue guardando su borrador');
   escribirPeriodo(A, 102, 1, 'p', 50);   // A sigue escribiendo
   await esperar();
   const g = guardado();
-  igual(Object.keys(g.entradas).sort(), ['101|1|p1', '103|1|p1'], 'el borrador es el de B, sin lo de A');
+  igual(Object.keys(g.entradas).sort(), ['101|1|p1', '102|1|p1', '103|1|p1'], 'lo de A y lo de B');
+  igual(clavesDe().length, 2, 'una clave por pestaña');
   igual(celdaPeriodo(A, 102, 1, 'p').props.value, 50, 'A conserva lo suyo en pantalla');
-  const a = avisos(A);
-  si(texto(a.arbol).includes('otra pestaña'), 'texto del aviso');
+  si(texto(avisos(A).arbol).includes('otra pestaña'), 'texto del aviso');
 });
 
 await prueba('dos pestañas que guardan la misma casilla: la segunda ve el conflicto en vez de sobrescribir', async () => {
@@ -821,6 +852,242 @@ await prueba('nota de alcance: «solo en este navegador»; nunca promete recuper
   escribirPeriodo(v, 101, 1, 'p', 90);
   const t = texto(avisos(v).arbol);
   si(/solo en este navegador/.test(t) && /Si se borran los datos del navegador, se pierde/.test(t), t);
+});
+
+
+// ═════════════════ Auditoría PR #83 ═════════════════
+/** Pulsa un botón de los avisos SIN esperar a que termine (la respuesta queda retenida). */
+const iniciarAviso = (v, contiene) => {
+  const a = avisos(v);
+  const b = nodos(a.arbol).find(n => n.type === 'button' && texto(n).includes(contiene));
+  si(b, `no está el botón «${contiene}»`);
+  usar(v.ventana);
+  return b.props.onClick();
+};
+const soltarGet = async (i = 0) => { const [g] = servidor.colaGet.splice(i, 1); si(g, 'no hay GET retenido'); g.soltar(); await esperar(); };
+/** Foto exacta de los borradores en el almacenamiento. */
+const foto = () => JSON.stringify([...mundo.datos.entries()].filter(([k]) => k.startsWith('educaone:borrador-notas')).sort());
+/** Recarga: desmonta y vuelve a montar la vista en la misma pestaña. */
+const recargar = (v, Comp = PER, op = {}) => { v.inst.desmontar(); return montarVista(Comp, v.ventana, op); };
+const prepararBorrador = () => {
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  escribirPeriodo(v, 102, 1, 'p', 72);
+  return recargar(v);
+};
+
+console.log('\n10. Respuestas antiguas: nunca modifican pantalla ni almacenamiento');
+await prueba('Recuperar en vuelo y se DESMONTA la vista: la respuesta vieja no toca nada; tras recargar sigue recuperable', async () => {
+  reiniciar();
+  let v = prepararBorrador();
+  const antes = foto();
+  servidor.retenerGet = true;
+  const p = iniciarAviso(v, 'Recuperar borrador');
+  await esperar();
+  igual(servidor.colaGet.length, 1, 'GET retenido');
+  v.inst.desmontar();
+  await soltarGet();
+  await p;
+  igual(foto(), antes, 'almacenamiento idéntico');
+  servidor.retenerGet = false;
+  v = montarVista(PER, v.ventana);
+  igual(borradorDe(v).pendiente.casillas, ['101|1|p1', '102|1|p1'], 'se vuelve a ofrecer');
+  await pulsarAviso(v, 'Recuperar borrador');
+  igual([celdaPeriodo(v, 101, 1, 'p').props.value, celdaPeriodo(v, 102, 1, 'p').props.value], [88, 72], 'recuperadas');
+});
+
+await prueba('Recuperar en vuelo y CAMBIA el contexto (otro curso): nada se aplica al curso nuevo; al volver, recuperable', async () => {
+  reiniciar();
+  const v = prepararBorrador();
+  const antes = foto();
+  servidor.retenerGet = true;
+  const p = iniciarAviso(v, 'Recuperar borrador');
+  await esperar();
+  usar(v.ventana); v.inst.actualizar({ contextoBorrador: { ...CTX, cursoId: 32 } });
+  await soltarGet();
+  await p; await esperar(); pintar(v);
+  igual(editadasEnPantalla(v), 0, 'nada en pantalla en el curso nuevo');
+  igual(celdaPeriodo(v, 101, 1, 'p').props.value, 80, 'la casilla muestra el servidor');
+  igual(foto(), antes, 'almacenamiento idéntico');
+  igual(clavesDe({ ...CTX, cursoId: 32 }).length, 0, 'nada escrito en el otro curso');
+  servidor.retenerGet = false;
+  usar(v.ventana); v.inst.actualizar({ contextoBorrador: CTX });
+  igual(borradorDe(v).pendiente.casillas, ['101|1|p1', '102|1|p1'], 'se ofrece al volver');
+  const v2 = recargar(v);
+  await pulsarAviso(v2, 'Recuperar borrador');
+  igual(celdaPeriodo(v2, 101, 1, 'p').props.value, 88, 'recuperable tras recargar');
+});
+
+await prueba('dos Recuperar seguidos: gana el último; el primero (respuesta vieja) no pisa lo escrito después', async () => {
+  reiniciar();
+  const v = prepararBorrador();
+  servidor.retenerGet = true;
+  const p1 = iniciarAviso(v, 'Recuperar borrador');
+  const p2 = iniciarAviso(v, 'Recuperar borrador');
+  await esperar();
+  igual(servidor.colaGet.length, 2, 'dos GET retenidos');
+  await soltarGet(1);                       // responde primero la 2.ª
+  await p2; pintar(v);
+  igual(celdaPeriodo(v, 101, 1, 'p').props.value, 88, 'aplicada la 2.ª');
+  escribirPeriodo(v, 101, 1, 'p', 70);     // el maestro sigue escribiendo
+  const antes = foto();
+  await soltarGet(0);                       // llega la 1.ª (vieja)
+  await p1; pintar(v);
+  igual(celdaPeriodo(v, 101, 1, 'p').props.value, 70, 'la vieja no devolvió el 88');
+  igual(foto(), antes, 'la vieja no escribió');
+  servidor.retenerGet = false;
+  const v2 = recargar(v);
+  await pulsarAviso(v2, 'Recuperar borrador');
+  igual([celdaPeriodo(v2, 101, 1, 'p').props.value, celdaPeriodo(v2, 102, 1, 'p').props.value], [70, 72], 'tras recargar: lo último');
+});
+
+await prueba('Recuperar en vuelo y se pulsa Descartar: la respuesta vieja no resucita el borrador', async () => {
+  reiniciar();
+  const v = prepararBorrador();
+  servidor.retenerGet = true;
+  const p = iniciarAviso(v, 'Recuperar borrador');
+  await esperar();
+  usar(v.ventana); borradorDe(v).descartar(); pintar(v);
+  await soltarGet();
+  await p; pintar(v);
+  igual(editadasEnPantalla(v), 0, 'nada en pantalla');
+  igual(guardado(), null, 'descartado');
+  const v2 = recargar(v);
+  si(!borradorDe(v2).pendiente, 'no reaparece tras recargar');
+});
+
+await prueba('otra pestaña cambia el borrador mientras se recupera: se cancela y al reintentar entra lo último', async () => {
+  reiniciar();
+  const A = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(A, 101, 1, 'p', 88);
+  const Bv = montarVista(PER, crearVentana('B'));
+  servidor.retenerGet = true;
+  const p = iniciarAviso(Bv, 'Recuperar borrador');
+  await esperar();
+  escribirPeriodo(A, 102, 1, 'p', 72);
+  await esperar();                          // B recibe el evento: invalida la recuperación
+  const antes = foto();
+  await soltarGet();
+  await p; pintar(Bv);
+  igual(editadasEnPantalla(Bv), 0, 'B no aplicó la respuesta vieja');
+  igual(foto(), antes, 'B no escribió ni borró');
+  si(/cancel/i.test(mensaje(Bv)?.texto || ''), mensaje(Bv)?.texto);
+  servidor.retenerGet = false;
+  await pulsarAviso(Bv, 'Recuperar borrador');
+  igual([celdaPeriodo(Bv, 101, 1, 'p').props.value, celdaPeriodo(Bv, 102, 1, 'p').props.value], [88, 72], 'con lo último de A');
+});
+
+await prueba('Guardar en vuelo (contraste) y se desmonta: no se envía nada ni se toca el borrador; tras recargar se recupera y guarda', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  const v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  servidor.retenerGet = true;
+  usar(w);
+  const b = nodos(pintar(v)).find(n => typeof n.type === 'function' && n.props?.onClick && texto(n.props.children).startsWith('Guardar ('));
+  const p = b.props.onClick();
+  await esperar();
+  const antes = foto();
+  v.inst.desmontar();
+  await soltarGet();
+  await p;
+  igual(servidor.posts.length, 0, 'sin POST');
+  igual(foto(), antes, 'borrador intacto');
+  servidor.retenerGet = false;
+  const v2 = montarVista(PER, w);
+  await pulsarAviso(v2, 'Recuperar borrador');
+  await guardar(v2);
+  igual(notas.get('101|1|p1'), 88, 'publicada al final');
+  igual(guardado(), null, 'borrador vacío');
+});
+
+console.log('\n11. Dos pestañas escriben ANTES de recibir el evento storage');
+await prueba('casillas distintas a la vez: ninguna pisa a la otra; tras recargar se recupera todo', async () => {
+  reiniciar();
+  const A = montarVista(PER, crearVentana('A'));
+  const Bv = montarVista(PER, crearVentana('B'));
+  // Sin entregar eventos entre medias: es la carrera.
+  escribirPeriodo(A, 101, 1, 'p', 88);
+  escribirPeriodo(Bv, 102, 1, 'p', 72);
+  escribirPeriodo(A, 103, 1, 'p', 64);
+  igual(mundo.eventos.length > 0, true, 'eventos aún sin entregar');
+  igual(Object.keys(guardado().entradas).sort(), ['101|1|p1', '102|1|p1', '103|1|p1'], 'las tres, antes de los eventos');
+  await esperar();
+  igual(Object.keys(guardado().entradas).sort(), ['101|1|p1', '102|1|p1', '103|1|p1'], 'las tres, después');
+  si(borradorDe(A).otraPestana && borradorDe(Bv).otraPestana, 'ambas avisan');
+  // Recarga (se cierran las dos y se abre una nueva).
+  A.inst.desmontar(); Bv.inst.desmontar();
+  const C = montarVista(PER, crearVentana('C'));
+  igual(borradorDe(C).pendiente.casillas, ['101|1|p1', '102|1|p1', '103|1|p1'], 'se ofrece todo');
+  igual(borradorDe(C).pendiente.pestanas, 2, 'de dos pestañas');
+  await pulsarAviso(C, 'Recuperar borrador');
+  igual([101, 102, 103].map(e => celdaPeriodo(C, e, 1, 'p').props.value), [88, 72, 64], 'todo en pantalla');
+  igual(clavesDe().length, 1, 'absorbidas en la copia propia');
+  const D = recargar(C);
+  igual(borradorDe(D).pendiente.casillas, ['101|1|p1', '102|1|p1', '103|1|p1'], 'tras otra recarga, sigue todo');
+});
+
+await prueba('la MISMA casilla con valores distintos a la vez: se conservan ambos; tras recargar se elige', async () => {
+  reiniciar();
+  const A = montarVista(PER, crearVentana('A'));
+  const Bv = montarVista(PER, crearVentana('B'));
+  escribirPeriodo(A, 101, 1, 'p', 88);
+  escribirPeriodo(Bv, 101, 1, 'p', 91);
+  await esperar();
+  igual(Object.values(guardado().divergentes).map(v => [...v].sort()), [[88, 91]], 'ambos valores guardados');
+  A.inst.desmontar(); Bv.inst.desmontar();
+  let C = montarVista(PER, crearVentana('C'));
+  await pulsarAviso(C, 'Recuperar borrador');
+  igual(editadasEnPantalla(C), 0, 'no se pone ninguno en pantalla sin elegir');
+  igual(borradorDe(C).divergentes.map(d => d.opciones.map(o => o.valor).sort()), [[88, 91]], 'se muestran ambos');
+  si(/valores distintos/.test(mensaje(C).texto), mensaje(C)?.texto);
+  si(texto(avisos(C).arbol).includes('Usar 91') && texto(avisos(C).arbol).includes('Usar 88'), 'botones de elección');
+  // Recarga sin elegir: siguen ambos.
+  C = recargar(C);
+  await pulsarAviso(C, 'Recuperar borrador');
+  const d = borradorDe(C).divergentes[0];
+  igual(d.opciones.map(o => o.valor).sort(), [88, 91], 'siguen ambos tras recargar');
+  usar(C.ventana); borradorDe(C).elegirDivergente(d.clave, d.opciones.findIndex(o => o.valor === 91)); pintar(C);
+  igual(celdaPeriodo(C, 101, 1, 'p').props.value, 91, 'el elegido, en pantalla sin guardar');
+  igual(guardado().entradas['101|1|p1'].valor, 91, 'el borrador ya no diverge');
+  igual(Object.keys(guardado().divergentes).length, 0, 'sin divergencias');
+  await guardar(C);
+  igual(notas.get('101|1|p1'), 91, 'publicada por decisión del maestro');
+});
+
+await prueba('una pestaña abierta cuyo borrador absorbe/descarta otra lo vuelve a escribir: nada se pierde al recargar', async () => {
+  reiniciar();
+  const A = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(A, 101, 1, 'p', 88);
+  const Bv = montarVista(PER, crearVentana('B'));
+  await pulsarAviso(Bv, 'Descartarlo');    // B descarta; A sigue abierta con lo suyo
+  await esperar();
+  igual(guardado()?.entradas['101|1|p1']?.valor, 88, 'A volvió a escribir su borrador');
+  si(!borradorDe(Bv).pendiente, 'B no se bloquea tras decidir');
+  A.inst.desmontar(); Bv.inst.desmontar();
+  const C = montarVista(PER, crearVentana('C'));
+  await pulsarAviso(C, 'Recuperar borrador');
+  igual(celdaPeriodo(C, 101, 1, 'p').props.value, 88, 'recuperable');
+});
+
+await prueba('al recuperar sin espacio para la copia combinada, NO se borran los borradores de origen', async () => {
+  reiniciar();
+  const A = montarVista(PER, crearVentana('A'));
+  const Bv = montarVista(PER, crearVentana('B'));
+  escribirPeriodo(A, 101, 1, 'p', 88);
+  escribirPeriodo(Bv, 102, 1, 'p', 72);
+  await esperar();
+  A.inst.desmontar(); Bv.inst.desmontar();
+  const C = montarVista(PER, crearVentana('C'));
+  mundo.lleno = true;
+  await pulsarAviso(C, 'Recuperar borrador');
+  igual(borradorDe(C).almacen, 'lleno', 'avisa');
+  igual(clavesDe().length, 2, 'los dos borradores de origen siguen');
+  mundo.lleno = false;
+  const D = recargar(C);
+  await pulsarAviso(D, 'Recuperar borrador');
+  igual([celdaPeriodo(D, 101, 1, 'p').props.value, celdaPeriodo(D, 102, 1, 'p').props.value], [88, 72], 'recuperable tras recargar');
 });
 
 console.log(`\n${ok} pasan, ${fallos.length} fallan`);

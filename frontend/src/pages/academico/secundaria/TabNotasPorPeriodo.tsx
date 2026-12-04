@@ -120,7 +120,7 @@ export const TabNotasPorPeriodo: React.FC<Props> = ({ estudiantes, asignaturaId,
     let avisoContraste = '';
     if (borrador.activo) {
       const chequeo = await borrador.antesDeGuardar(B.desdePeriodo(editadas));
-      if (!chequeo.ok) { setMensaje({ tipo: 'error', texto: chequeo.error }); setSaving(false); return; }
+      if (!chequeo.ok) { setMensaje({ tipo: chequeo.cancelada ? 'warning' : 'error', texto: chequeo.error }); setSaving(false); return; }
       enviar = chequeo.enviar;
       if (chequeo.conflictos) avisoContraste += ` ${chequeo.conflictos} casilla(s) no se enviaron porque cambiaron en el servidor desde que las escribió: vea «Conflictos».`;
       if (chequeo.yaEnServidor) avisoContraste += ` ${chequeo.yaEnServidor} ya estaban guardadas con ese valor.`;
