@@ -14,6 +14,8 @@ interface User {
   tanda: string | null;
   activo: boolean;
   nombre_completo: string;
+  /** Lo envía el servidor (Usuario.to_dict); separa el borrador local de notas por colegio. */
+  colegio_id?: number | null;
 }
 
 interface AuthContextType {

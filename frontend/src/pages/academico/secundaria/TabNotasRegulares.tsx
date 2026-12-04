@@ -6,6 +6,9 @@ import {
   EstudianteData, CampoEditable, CAMPOS_PERIODOS, NOMBRES_COMPETENCIAS,
   getLiteral, getNotaClass,
 } from './tipos';
+import * as B from '../../../utils/borradorNotas';
+import { useBorradorNotas } from './useBorradorNotas';
+import { AvisosBorrador } from './AvisosBorrador';
 
 // ════════════════════════════════════════════════════════════════════
 // TAB NOTAS REGULARES
@@ -25,7 +28,9 @@ interface Props {
   /** ENT-A · curso desde el que se edita: el servidor autoriza con ESTE curso. */
   cursoId?: number;
   /** ENT-A · informa al padre de lo pendiente y de si se está guardando. */
-  onEstadoEdicion?: (e: { pendientes: number; guardando: boolean }) => void;
+  onEstadoEdicion?: (e: { pendientes: number; guardando: boolean; borrador: boolean }) => void;
+  /** NOTAS-BORRADOR · contexto del borrador local (null: sin borrador, p. ej. solo lectura). */
+  contextoBorrador?: B.ContextoBorrador | null;
 }
 
 /** ENT-A · Quita SOLO las casillas guardadas cuyo valor sigue siendo el que se
@@ -43,7 +48,7 @@ function quitarGuardadas<T extends Record<string, Record<string, number | null |
 
 type EditadasState = Record<string, Partial<Record<CampoEditable, number | null>>>;
 
-export const TabNotasRegulares: React.FC<Props> = ({ estudiantes, asignaturaId, puedeEditar, onReload, onAbrirFicha, periodosCerrados = {}, cursoId, onEstadoEdicion }) => {
+export const TabNotasRegulares: React.FC<Props> = ({ estudiantes, asignaturaId, puedeEditar, onReload, onAbrirFicha, periodosCerrados = {}, cursoId, onEstadoEdicion, contextoBorrador = null }) => {
   const [competenciaActiva, setCompetenciaActiva] = useState<number>(1);
   const [editadas, setEditadas] = useState<EditadasState>({});
   const [saving, setSaving] = useState(false);
@@ -53,8 +58,19 @@ export const TabNotasRegulares: React.FC<Props> = ({ estudiantes, asignaturaId, 
 
   // ENT-A · el padre sabe si hay cambios sin guardar o un guardado en curso.
   const nPendientes = Object.values(editadas).reduce((n, c) => n + Object.keys(c).length, 0);
-  useEffect(() => { onEstadoEdicion?.({ pendientes: nPendientes, guardando: saving }); }, [nPendientes, saving]);
-  useEffect(() => () => onEstadoEdicion?.({ pendientes: 0, guardando: false }), []);
+
+  // NOTAS-BORRADOR · lo escrito y no guardado se copia a un borrador local.
+  const borrador = useBorradorNotas(contextoBorrador, estudiantes, {
+    agregar: cs => setEditadas(prev => B.agregarCompetencia(prev, cs) as EditadasState),
+    quitar: ks => setEditadas(prev => B.quitarCompetencia(prev, ks) as EditadasState),
+  });
+  useEffect(() => { borrador.sincronizar(B.desdeCompetencia(editadas)); }, [editadas]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Hay un borrador encontrado sin decidir: no se escribe encima. */
+  const bloqueadoPorBorrador = !!borrador.pendiente;
+
+  useEffect(() => { onEstadoEdicion?.({ pendientes: nPendientes, guardando: saving, borrador: borrador.persistible }); },
+    [nPendientes, saving, borrador.persistible]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => onEstadoEdicion?.({ pendientes: 0, guardando: false, borrador: false }), []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleNotaChange = useCallback((estId: number, compNum: number, campo: CampoEditable, valor: string) => {
     let num: number | null;
@@ -104,6 +120,19 @@ export const TabNotasRegulares: React.FC<Props> = ({ estudiantes, asignaturaId, 
       return;
     }
     setSaving(true);
+    setMensaje(null);
+    // NOTAS-BORRADOR · antes de enviar, contraste con el servidor: lo que otra
+    // sesión cambió después de que se empezara a escribir NO se sobrescribe.
+    let enviar: Set<string> | null = null;
+    let avisoContraste = '';
+    if (borrador.activo) {
+      const chequeo = await borrador.antesDeGuardar(B.desdeCompetencia(editadas));
+      if (!chequeo.ok) { setMensaje({ tipo: chequeo.cancelada ? 'warning' : 'error', texto: chequeo.error }); setSaving(false); return; }
+      enviar = chequeo.enviar;
+      if (chequeo.conflictos) avisoContraste += ` ${chequeo.conflictos} casilla(s) no se enviaron porque cambiaron en el servidor desde que las escribió: vea «Conflictos».`;
+      if (chequeo.yaEnServidor) avisoContraste += ` ${chequeo.yaEnServidor} ya estaban guardadas con ese valor.`;
+      if (chequeo.desaparecidas) avisoContraste += ` ${chequeo.desaparecidas} son de estudiantes que ya no están en la lista: no se enviaron.`;
+    }
     // ENT-A · Cada casilla termina en uno de tres estados: GUARDADA, IGNORADA
     // (período cerrado sin permiso vigente: el servidor responde 200 y la
     // indica en `periodos_cerrados_ignorados`) o RECHAZADA (error del
@@ -120,7 +149,10 @@ export const TabNotasRegulares: React.FC<Props> = ({ estudiantes, asignaturaId, 
         const [estIdStr, compNumStr] = k.split('-');
         const estId = parseInt(estIdStr);
         const compNum = parseInt(compNumStr);
-        const cambios = editadas[k];
+        // Solo las casillas que pasaron el contraste con el servidor.
+        const cambios = Object.fromEntries(Object.entries(editadas[k]).filter(([campo]) =>
+          !enviar || enviar.has(B.claveCasilla(estId, compNum, campo as B.CampoNota)))) as EditadasState[string];
+        if (!Object.keys(cambios).length) continue;
         try {
           const res = await api.post('/calificaciones-secundaria', {
             estudiante_id: estId,
@@ -146,8 +178,10 @@ export const TabNotasRegulares: React.FC<Props> = ({ estudiantes, asignaturaId, 
       if (ignoradas.length) partes.push(`No se guardaron (período cerrado sin permiso vigente): ${ignoradas.join('; ')}.`);
       if (rechazadas.length) partes.push(`Rechazadas por el servidor: ${rechazadas.join('; ')}.`);
       if (ignoradas.length || rechazadas.length) partes.push('Lo escrito se conserva en pantalla, marcado «sin guardar».');
-      setMensaje({ tipo: rechazadas.length ? 'error' : ignoradas.length ? 'warning' : 'success', texto: partes.join(' ') });
+      if (avisoContraste) partes.push(avisoContraste.trim());
+      setMensaje({ tipo: rechazadas.length ? 'error' : (ignoradas.length || avisoContraste) ? 'warning' : 'success', texto: partes.join(' ') });
       // Solo se limpia lo guardado (y si no se tocó después de enviarlo).
+      borrador.confirmadas(B.desdeCompetencia(enviadasGuardadas));
       setEditadas(prev => quitarGuardadas(prev, enviadasGuardadas));
       await onReload();
     } finally {
@@ -245,7 +279,7 @@ export const TabNotasRegulares: React.FC<Props> = ({ estudiantes, asignaturaId, 
         step={0.01}
         value={val ?? ''}
         onChange={e => handleNotaChange(est.estudiante.id, compNum, campo, e.target.value)}
-        disabled={saving}
+        disabled={saving || bloqueadoPorBorrador}
         title={sinGuardar ? 'Escrito sin guardar' : autorizada ? 'Corrección autorizada por Dirección (permiso temporal)' : undefined}
         data-autorizada={autorizada ? 'si' : undefined}
         data-sin-guardar={sinGuardar ? 'si' : undefined}
@@ -269,15 +303,18 @@ export const TabNotasRegulares: React.FC<Props> = ({ estudiantes, asignaturaId, 
     <div className="space-y-4">
       {mensaje && <Alert variant={mensaje.tipo} onClose={() => setMensaje(null)}>{mensaje.texto}</Alert>}
 
+      <AvisosBorrador borrador={borrador} onResultado={setMensaje}
+        nombreDe={id => estudiantes.find(e => e.estudiante.id === id)?.estudiante.nombre_completo || `#${id}`} />
+
       {/* Acción guardar */}
       {Object.keys(editadas).length > 0 && puedeEditar && (
         <div className="flex justify-end gap-2">
-          <Button variant="secondary" disabled={saving} onClick={() => {
+          <Button variant="secondary" disabled={saving || bloqueadoPorBorrador} onClick={() => {
             if (window.confirm(`¿Descartar ${nPendientes} cambio(s) sin guardar? No se puede deshacer.`)) { setEditadas({}); setMensaje(null); }
           }}>
             Descartar lo no guardado
           </Button>
-          <Button onClick={guardar} loading={saving} icon={<Save size={16} />} variant="success">
+          <Button onClick={guardar} loading={saving} disabled={bloqueadoPorBorrador} icon={<Save size={16} />} variant="success">
             Guardar ({Object.keys(editadas).length})
           </Button>
         </div>

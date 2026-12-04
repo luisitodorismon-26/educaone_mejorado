@@ -39,7 +39,14 @@ export const AcademicoSecundariaPage: React.FC<Props> = ({ cursoId, asignaturaId
   // Estado de cierre de períodos (para bloquear casillas de períodos cerrados)
   const [periodosCerrados, setPeriodosCerrados] = useState<Record<string, boolean>>({ p1: false, p2: false, p3: false, p4: false });
   // ENT-A · cambios de notas sin guardar y guardado en curso (los informa la vista).
-  const [edicion, setEdicion] = useState<{ pendientes: number; guardando: boolean }>({ pendientes: 0, guardando: false });
+  const [edicion, setEdicion] = useState<{ pendientes: number; guardando: boolean; borrador?: boolean }>({ pendientes: 0, guardando: false });
+  // NOTAS-BORRADOR · año escolar activo (nombre que da el servidor) para separar el borrador local.
+  const [anoEscolar, setAnoEscolar] = useState<string | null>(null);
+  /** Borrador local solo para quien califica (el profesor), separado por colegio,
+   *  usuario, año escolar, curso y asignatura (competencia y período van por casilla). */
+  const contextoBorrador = useMemo(() => (puedeEditar && user && anoEscolar && cursoId && asignaturaId
+    ? { colegioId: user.colegio_id ?? null, usuarioId: user.id, ano: anoEscolar, cursoId, asignaturaId }
+    : null), [puedeEditar, user, anoEscolar, cursoId, asignaturaId]);
   // Cerrar o recargar el navegador con cambios sin guardar: el navegador avisa.
   useEffect(() => {
     if (edicion.pendientes === 0 && !edicion.guardando) return;
@@ -52,8 +59,15 @@ export const AcademicoSecundariaPage: React.FC<Props> = ({ cursoId, asignaturaId
   const puedeDejarNotas = () => {
     if (edicion.guardando) return false;
     if (edicion.pendientes === 0) return true;
-    return window.confirm(`Hay ${edicion.pendientes} cambio(s) de notas sin guardar. Si continúa, se perderán.\n\n` +
-      'Pulse «Cancelar» para quedarse y guardarlos.');
+    // NOTAS-BORRADOR · si lo escrito quedó en el borrador local, se dice así (sin
+    // prometer más de lo que hay: vive solo en este navegador).
+    if (edicion.borrador) {
+      return window.confirm(`Hay ${edicion.pendientes} cambio(s) de notas sin guardar (no publicados).\n\n` +
+        'Quedan como borrador SOLO en este navegador: al volver podrá recuperarlos o descartarlos. ' +
+        'Si se borran los datos del navegador, se pierden.\n\nPulse «Cancelar» para quedarse y guardarlos.');
+    }
+    return window.confirm(`Hay ${edicion.pendientes} cambio(s) de notas sin guardar. Si continúa, se perderán ` +
+      '(este navegador no pudo guardar un borrador).\n\nPulse «Cancelar» para quedarse y guardarlos.');
   };
 
   useEffect(() => {
@@ -66,6 +80,7 @@ export const AcademicoSecundariaPage: React.FC<Props> = ({ cursoId, asignaturaId
     try {
       const res = await api.get(`/calificaciones-secundaria/curso/${cursoId}/asignatura/${asignaturaId}`);
       setEstudiantes(res.data.calificaciones || []);
+      if (typeof res.data.ano_escolar === 'string') setAnoEscolar(res.data.ano_escolar);
       if (res.data.periodos_cerrados) {
         setPeriodosCerrados(res.data.periodos_cerrados);
       }
@@ -211,6 +226,8 @@ export const AcademicoSecundariaPage: React.FC<Props> = ({ cursoId, asignaturaId
                 periodosCerrados={periodosCerrados}
                 cursoId={cursoId}
                 onEstadoEdicion={setEdicion}
+                contextoBorrador={contextoBorrador}
+                key={`comp-${cursoId}-${asignaturaId}-${user?.id ?? 0}`}
               />
             ) : (
               <TabNotasPorPeriodo
@@ -221,6 +238,8 @@ export const AcademicoSecundariaPage: React.FC<Props> = ({ cursoId, asignaturaId
                 periodosCerrados={periodosCerrados}
                 cursoId={cursoId}
                 onEstadoEdicion={setEdicion}
+                contextoBorrador={contextoBorrador}
+                key={`per-${cursoId}-${asignaturaId}-${user?.id ?? 0}`}
               />
             )}
           </div>
