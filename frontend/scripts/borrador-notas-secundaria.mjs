@@ -1,0 +1,827 @@
+/**
+ * NOTAS-BORRADOR · Borrador local de calificaciones de Secundaria (datos sintéticos).
+ *
+ * Sin framework ni DOM: compila con esbuild el código REAL de
+ *   - pages/academico/secundaria/TabNotasPorPeriodo.tsx   (vista por período)
+ *   - pages/academico/secundaria/TabNotasRegulares.tsx    (vista por competencia)
+ *   - pages/academico/secundaria/AvisosBorrador.tsx       (avisos y botones)
+ *   - pages/academico/secundaria/useBorradorNotas.ts + utils/borradorNotas.ts
+ * y lo ejecuta con un mini-motor de hooks. Se simulan:
+ *   - un servidor en memoria (GET de notas del curso/asignatura y POST por
+ *     competencia, con períodos cerrados que se ignoran y estudiantes rechazados);
+ *   - el almacenamiento del navegador COMPARTIDO entre «pestañas» (cada pestaña
+ *     es una ventana simulada con sus propios oyentes del evento `storage`),
+ *     que puede llenarse o bloquearse;
+ *   - la pérdida de conexión (GET y POST fallan sin respuesta).
+ *
+ *   cd frontend && node scripts/borrador-notas-secundaria.mjs
+ */
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { build } from 'esbuild';
+
+const aqui = dirname(fileURLToPath(import.meta.url));
+const SRC = join(aqui, '..', 'src');
+
+let ok = 0; const fallos = [];
+const prueba = async (nombre, fn) => {
+  try { await fn(); ok++; console.log(`  \x1b[92mPASA\x1b[0m  ${nombre}`); }
+  catch (e) { fallos.push([nombre, e.message]); console.log(`  \x1b[91mFALLA\x1b[0m ${nombre}\n        ${e.stack?.split('\n').slice(0, 3).join('\n        ')}`); }
+};
+const si = (c, msg) => { if (!c) throw new Error(msg || 'falso'); };
+const igual = (a, b, msg) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg || 'distinto'}: ${JSON.stringify(a)} ≠ ${JSON.stringify(b)}`); };
+
+// ───────────── Mini-motor de hooks (render superficial) ─────────────
+const MOTOR = `
+let actual = null;
+export const Fragment = Symbol('Fragment');
+export const jsx = (type, props, key) => ({ type, props: props || {}, key });
+export const jsxs = jsx;
+const iguales = (a, b) => a && b && a.length === b.length && a.every((x, i) => Object.is(x, b[i]));
+export function useState(inicial) {
+  const inst = actual, i = inst.i++;
+  if (!(i in inst.hooks)) inst.hooks[i] = { valor: typeof inicial === 'function' ? inicial() : inicial };
+  const h = inst.hooks[i];
+  if (!h.set) h.set = (v) => {
+    const nuevo = typeof v === 'function' ? v(h.valor) : v;
+    if (!inst.montado) return;
+    h.valor = nuevo; inst.sucio = true;
+  };
+  return [h.valor, h.set];
+}
+export function useRef(inicial) {
+  const inst = actual, i = inst.i++;
+  if (!(i in inst.hooks)) inst.hooks[i] = { current: inicial };
+  return inst.hooks[i];
+}
+export function useMemo(fn, deps) {
+  const inst = actual, i = inst.i++;
+  const h = inst.hooks[i] || (inst.hooks[i] = {});
+  if (!h.hecho || !deps || !iguales(h.deps, deps)) { h.deps = deps; h.memo = fn(); h.hecho = true; }
+  return h.memo;
+}
+export function useCallback(fn, deps) { return useMemo(() => fn, deps); }
+export function useEffect(fn, deps) {
+  const inst = actual, i = inst.i++;
+  const h = inst.hooks[i] || (inst.hooks[i] = {});
+  if (!deps || !iguales(h.deps, deps)) { h.deps = deps; inst.pendientes.push(h); h.fn = fn; }
+}
+export function montar(Comp, props) {
+  const inst = { Comp, props, hooks: {}, pendientes: [], montado: true, sucio: true, arbol: null };
+  const render = () => {
+    let vueltas = 0;
+    while (inst.sucio && inst.montado && vueltas++ < 50) {
+      inst.sucio = false; inst.i = 0; actual = inst;
+      inst.arbol = Comp(inst.props);
+      actual = null;
+      const pend = inst.pendientes.splice(0);
+      for (const h of pend) { if (h.limpiar) h.limpiar(); const r = h.fn(); h.limpiar = typeof r === 'function' ? r : null; }
+    }
+    return inst.arbol;
+  };
+  inst.render = render;
+  inst.actualizar = (props) => { inst.props = { ...inst.props, ...props }; inst.sucio = true; render(); };
+  inst.desmontar = () => { for (const h of Object.values(inst.hooks)) if (h && h.limpiar) { h.limpiar(); h.limpiar = null; } inst.montado = false; };
+  render();
+  return inst;
+}
+`;
+
+// ───────────── Servidor simulado (api) ─────────────
+const API = `
+export const servidor = { red: true, ano: 'S-2026', filas: () => [], post: () => ({ data: {} }), gets: 0, posts: [] };
+const sinRed = () => Object.assign(new Error('Network Error'), { isAxiosError: true });
+const api = {
+  get: async (url) => {
+    servidor.gets++;
+    await null;
+    if (!servidor.red) throw sinRed();
+    return { data: { calificaciones: servidor.filas(), ano_escolar: servidor.ano,
+      periodos_cerrados: { p1: false, p2: false, p3: false, p4: false } } };
+  },
+  post: async (url, body) => {
+    servidor.posts.push(JSON.parse(JSON.stringify(body)));
+    await null;
+    if (!servidor.red) throw sinRed();
+    return servidor.post(body);
+  },
+};
+export default api;
+`;
+
+const res = await build({
+  stdin: {
+    contents: `
+export { TabNotasPorPeriodo } from './pages/academico/secundaria/TabNotasPorPeriodo';
+export { TabNotasRegulares } from './pages/academico/secundaria/TabNotasRegulares';
+export { AvisosBorrador } from './pages/academico/secundaria/AvisosBorrador';
+export * as B from './utils/borradorNotas';
+export { servidor } from './services/api';
+export { montar } from 'motor/jsx-runtime';`,
+    resolveDir: SRC, loader: 'js',
+  },
+  bundle: true, write: false, format: 'esm', platform: 'node',
+  jsx: 'automatic', jsxImportSource: 'motor', logLevel: 'silent',
+  plugins: [{
+    name: 'sustitutos',
+    setup(b) {
+      b.onResolve({ filter: /^react$|^motor\/jsx-runtime$|^motor\/jsx-dev-runtime$/ }, () => ({ path: 'motor', namespace: 'v' }));
+      b.onResolve({ filter: /services\/api$/ }, () => ({ path: 'api', namespace: 'v' }));
+      b.onResolve({ filter: /components\/ui$/ }, () => ({ path: 'ui', namespace: 'v' }));
+      b.onResolve({ filter: /^lucide-react$/ }, () => ({ path: 'iconos', namespace: 'v' }));
+      b.onLoad({ filter: /.*/, namespace: 'v' }, (a) => ({
+        loader: 'js', resolveDir: SRC,
+        contents: a.path === 'motor' ? MOTOR
+          : a.path === 'api' ? API
+          : a.path === 'ui' ? 'export const Button = () => null; export const Alert = () => null;'
+          : 'const I = () => null; export const Save=I,BookOpen=I,ChevronDown=I,CheckCircle=I;',
+      }));
+    },
+  }],
+});
+const M = await import('data:text/javascript;base64,' + Buffer.from(res.outputFiles[0].text).toString('base64'));
+const { B, servidor } = M;
+
+// ───────────── Navegador simulado: almacenamiento compartido entre pestañas ─────────────
+const mundo = { datos: new Map(), lleno: false, bloqueado: false, ventanas: [] };
+const avisar = (origen, key, oldValue, newValue) => {
+  // Como el navegador: el evento llega a las OTRAS pestañas, después.
+  for (const w of mundo.ventanas) if (w !== origen) setImmediate(() => { for (const f of [...w.oyentes]) f({ key, oldValue, newValue }); });
+};
+const crearVentana = (nombre) => {
+  const v = { nombre, oyentes: new Set(), confirmar: true, confirms: [] };
+  v.confirm = (t) => { v.confirms.push(t); return v.confirmar; };
+  v.addEventListener = (t, f) => { if (t === 'storage') v.oyentes.add(f); };
+  v.removeEventListener = (t, f) => { if (t === 'storage') v.oyentes.delete(f); };
+  const almacen = {
+    getItem: (k) => (mundo.datos.has(k) ? mundo.datos.get(k) : null),
+    setItem: (k, val) => {
+      if (mundo.lleno) throw Object.assign(new Error('The quota has been exceeded.'), { name: 'QuotaExceededError' });
+      const viejo = almacen.getItem(k); mundo.datos.set(k, String(val)); avisar(v, k, viejo, String(val));
+    },
+    removeItem: (k) => { if (!mundo.datos.has(k)) return; const viejo = mundo.datos.get(k); mundo.datos.delete(k); avisar(v, k, viejo, null); },
+  };
+  Object.defineProperty(v, 'localStorage', { get: () => { if (mundo.bloqueado) throw new Error('SecurityError: access denied'); return almacen; } });
+  mundo.ventanas.push(v);
+  return v;
+};
+let ventanaActual = null;
+Object.defineProperty(globalThis, 'window', { get: () => ventanaActual, configurable: true });
+const usar = (v) => { ventanaActual = v; };
+
+// ───────────── Datos sintéticos del servidor ─────────────
+const CAMPOS = ['p1', 'rp1', 'p2', 'rp2', 'p3', 'rp3', 'p4', 'rp4'];
+const ALUMNOS = [
+  { id: 101, nombre: 'Ana Sintética', no: 1 },
+  { id: 102, nombre: 'Beto Prueba', no: 2 },
+  { id: 103, nombre: 'Carla Ficticia', no: 3 },
+];
+const notas = new Map();          // "est|comp|campo" → valor (lo que el servidor tiene)
+let cerrados = new Set();         // períodos cerrados: el servidor IGNORA esas casillas
+let rechazar = new Set();         // estudiantes cuyo POST se rechaza (400)
+let guardarYPerderRespuesta = false; // guarda y luego «se cae» la respuesta
+let alumnos = ALUMNOS;
+const filas = () => alumnos.map(a => ({
+  estudiante: { id: a.id, nombre_completo: a.nombre, no_lista: a.no, retirado: false },
+  permanencia: null, cf: null, literal: null, evaluacion_extra: null,
+  pc_por_periodo: { pc1: null, pc2: null, pc3: null, pc4: null },
+  competencias: Object.fromEntries([1, 2, 3, 4].map(c => [c, {
+    ...Object.fromEntries(CAMPOS.map(f => [f, notas.has(`${a.id}|${c}|${f}`) ? notas.get(`${a.id}|${c}|${f}`) : null])),
+    promedio_competencia: null,
+  }])),
+}));
+servidor.filas = filas;
+servidor.post = (body) => {
+  if (rechazar.has(body.estudiante_id)) throw { response: { status: 400, data: { error: 'Rechazada por el servidor (prueba)' } } };
+  const ign = [];
+  for (const f of CAMPOS) if (f in body) {
+    const per = Number(f.replace(/\D/g, ''));
+    if (cerrados.has(per)) { if (!ign.includes(per)) ign.push(per); continue; }
+    if (body[f] === null) notas.delete(`${body.estudiante_id}|${body.competencia_numero}|${f}`);
+    else notas.set(`${body.estudiante_id}|${body.competencia_numero}|${f}`, body[f]);
+  }
+  if (guardarYPerderRespuesta) throw Object.assign(new Error('timeout'), { isAxiosError: true });
+  return { data: { periodos_cerrados_ignorados: ign } };
+};
+/** Otra sesión (otro dispositivo) cambia una nota directamente en el servidor. */
+const otraSesion = (est, comp, campo, v) => notas.set(`${est}|${comp}|${campo}`, v);
+
+const reiniciar = () => {
+  mundo.datos.clear(); mundo.lleno = false; mundo.bloqueado = false; mundo.ventanas.length = 0;
+  notas.clear(); cerrados = new Set(); rechazar = new Set(); guardarYPerderRespuesta = false; alumnos = ALUMNOS;
+  servidor.red = true; servidor.ano = 'S-2026'; servidor.gets = 0; servidor.posts.length = 0;
+  // Notas ya publicadas (sintéticas).
+  otraSesion(101, 1, 'p1', 80); otraSesion(102, 1, 'p1', 65); otraSesion(103, 2, 'p1', 90);
+};
+
+const CTX = { colegioId: 7, usuarioId: 501, ano: 'S-2026', cursoId: 31, asignaturaId: 9 };
+const clave = (c = CTX) => B.claveAlmacen(c);
+const guardado = (c = CTX) => { const s = mundo.datos.get(clave(c)); return s ? JSON.parse(s) : null; };
+
+// ───────────── Utilidades del árbol ─────────────
+const esperar = async () => { for (let i = 0; i < 25; i++) await new Promise(r => setImmediate(r)); };
+const nodos = (n, out = []) => {
+  if (!n || typeof n !== 'object') return out;
+  if (Array.isArray(n)) { n.forEach(x => nodos(x, out)); return out; }
+  out.push(n); nodos(n.props?.children, out); return out;
+};
+const texto = (n) => typeof n === 'string' || typeof n === 'number' ? String(n) : Array.isArray(n) ? n.map(texto).join('') : n && n.props ? texto(n.props.children) : '';
+
+const montarVista = (Comp, ventana, { ctx = CTX, puedeEditar = true } = {}) => {
+  usar(ventana);
+  const vista = { ventana, edicion: null };
+  vista.inst = M.montar(Comp, {
+    estudiantes: filas(), asignaturaId: 9, puedeEditar, cursoId: 31, contextoBorrador: ctx,
+    periodosCerrados: { p1: false, p2: false, p3: false, p4: false },
+    onEstadoEdicion: (e) => { vista.edicion = e; },
+    onReload: async () => { vista.inst.actualizar({ estudiantes: filas() }); },
+  });
+  vista.Comp = Comp;
+  return vista;
+};
+const pintar = (v) => { usar(v.ventana); v.inst.render(); return v.inst.arbol; };
+const borradorDe = (v) => nodos(pintar(v)).find(n => n.props && n.props.borrador && n.props.nombreDe).props.borrador;
+
+/** Celda (input o span) de la vista por período, en el período activo. */
+const celdaPeriodo = (v, est, comp, tipo) => {
+  const fila = nodos(pintar(v)).find(n => n.type === 'tr' && n.key == est);
+  const tds = nodos(fila.props.children).filter(n => n.type === 'td');
+  const td = tds[2 + (comp - 1) * 2 + (tipo === 'rp' ? 1 : 0)];
+  return nodos(td.props.children)[0];
+};
+const irAPeriodo = (v, n) => {
+  const b = nodos(pintar(v)).find(x => x.type === 'button' && texto(x).startsWith(`Período ${n}`));
+  b.props.onClick(); pintar(v);
+};
+const escribirPeriodo = (v, est, comp, tipo, valor) => {
+  const c = celdaPeriodo(v, est, comp, tipo);
+  si(c.type === 'input' && !c.props.disabled, `la casilla ${est}/C${comp}/${tipo} no es editable`);
+  c.props.onChange({ target: { value: valor === null ? '' : String(valor) } });
+  pintar(v);
+};
+/** Celda de la vista por competencia. */
+const celdaCompetencia = (v, est, comp, campo) => {
+  let arbol = pintar(v);
+  const sel = nodos(arbol).find(n => n.type === 'select');
+  if (String(sel.props.value) !== String(comp)) { sel.props.onChange({ target: { value: String(comp) } }); arbol = pintar(v); }
+  const fila = nodos(arbol).find(n => n.type === 'tr' && n.key === `${est}-${comp}`);
+  const tds = nodos(fila.props.children).filter(n => n.type === 'td');
+  return nodos(tds[2 + CAMPOS.indexOf(campo)].props.children)[0];
+};
+const escribirCompetencia = (v, est, comp, campo, valor) => {
+  const c = celdaCompetencia(v, est, comp, campo);
+  si(c.type === 'input' && !c.props.disabled, `la casilla ${est}/C${comp}/${campo} no es editable`);
+  c.props.onChange({ target: { value: valor === null ? '' : String(valor) } });
+  pintar(v);
+};
+const botonVista = (v, contiene) => nodos(pintar(v)).find(n => typeof n.type === 'function' && n.props && texto(n.props.children).includes(contiene));
+const guardar = async (v) => {
+  usar(v.ventana);
+  const b = nodos(pintar(v)).find(n => typeof n.type === 'function' && n.props?.onClick && texto(n.props.children).startsWith('Guardar ('));
+  si(b, 'no está el botón Guardar');
+  si(!b.props.disabled, 'Guardar está deshabilitado');
+  await b.props.onClick(); await esperar(); pintar(v);
+};
+const mensaje = (v) => { const a = nodos(pintar(v)).find(n => n.props && n.props.variant && n.props.onClose); return a ? { tipo: a.props.variant, texto: texto(a.props.children) } : null; };
+/** Monta los AVISOS reales con el borrador real de la vista y pulsa un botón. */
+const avisos = (v) => {
+  usar(v.ventana);
+  const nodo = nodos(pintar(v)).find(n => n.props && n.props.borrador && n.props.nombreDe);
+  const a = M.montar(nodo.type, nodo.props);
+  return a;
+};
+const pulsarAviso = async (v, contiene) => {
+  const a = avisos(v);
+  const b = nodos(a.arbol).find(n => n.type === 'button' && texto(n).includes(contiene));
+  si(b, `no está el botón «${contiene}»`);
+  usar(v.ventana);
+  await b.props.onClick();
+  await esperar(); pintar(v);
+  return a;
+};
+const editadasEnPantalla = (v) => {
+  const ed = v.edicion; return ed ? ed.pendientes : 0;
+};
+
+// ═════════════════ Pruebas ═════════════════
+const { TabNotasPorPeriodo: PER, TabNotasRegulares: COMP } = M;
+
+console.log('\n1. Borrador por contexto (vista por período)');
+await prueba('lo escrito se copia al borrador con su base; la clave separa colegio, maestro, año, curso y asignatura', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  escribirPeriodo(v, 102, 3, 'p', 71);
+  const k = clave();
+  igual(k, 'educaone:borrador-notas:v1:col7:usr501:anoS-2026:cur31:asig9', 'clave');
+  const g = guardado();
+  si(g, 'no hay borrador');
+  igual(Object.keys(g.entradas).sort(), ['101|1|p1', '102|3|p1'], 'casillas');
+  igual([g.entradas['101|1|p1'].valor, g.entradas['101|1|p1'].base, g.entradas['101|1|p1'].periodo], [88, 80, 1], 'valor/base/período');
+  igual(g.entradas['102|3|p1'].base, null, 'base de casilla vacía');
+  igual(servidor.posts.length, 0, 'no se publicó nada');
+  si(v.edicion.borrador === true, 'el padre debe saber que quedó en borrador');
+});
+
+await prueba('cambio de período: cada casilla queda en SU período (competencia y período en la casilla)', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 2, 'p', 75);
+  irAPeriodo(v, 2);
+  escribirPeriodo(v, 101, 2, 'p', 60);
+  escribirPeriodo(v, 101, 2, 'rp', 72);
+  const g = guardado();
+  igual(Object.keys(g.entradas).sort(), ['101|2|p1', '101|2|p2', '101|2|rp2'], 'casillas');
+  igual([g.entradas['101|2|p1'].valor, g.entradas['101|2|p2'].valor, g.entradas['101|2|rp2'].valor], [75, 60, 72], 'valores');
+  irAPeriodo(v, 1);
+  igual(celdaPeriodo(v, 101, 2, 'p').props.value, 75, 'P1 sigue en pantalla');
+});
+
+console.log('\n2. Recarga, salida y regreso: ofrecer, nunca recuperar ni publicar solo');
+await prueba('recarga: se ofrece Recuperar/Descartar; nada se pone en pantalla ni se publica; casillas bloqueadas', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  v.inst.desmontar();                       // recarga / salir
+  const gets = servidor.gets;
+  v = montarVista(PER, w);                  // volver
+  const b = borradorDe(v);
+  si(b.pendiente && Object.keys(b.pendiente.entradas).length === 1, 'debe ofrecer el borrador');
+  const c = celdaPeriodo(v, 101, 1, 'p');
+  igual(c.props.value, 80, 'en pantalla está lo del servidor, no el borrador');
+  si(c.props.disabled, 'las casillas quedan bloqueadas mientras no se decide');
+  igual(editadasEnPantalla(v), 0, 'sin cambios en pantalla');
+  igual(servidor.posts.length, 0, 'sin POST');
+  igual(servidor.gets, gets, 'ni siquiera se consulta hasta que se pulse Recuperar');
+  const a = avisos(v);
+  si(texto(a.arbol).includes('Hay un borrador de notas sin guardar'), 'aviso visible');
+  si(nodos(a.arbol).some(n => n.type === 'button' && texto(n).includes('Recuperar borrador')), 'botón Recuperar');
+  si(nodos(a.arbol).some(n => n.type === 'button' && texto(n).includes('Descartarlo')), 'botón Descartarlo');
+  // Mientras no decide, nada pisa el borrador.
+  si(guardado().entradas['101|1|p1'].valor === 88, 'borrador intacto');
+});
+
+await prueba('Recuperar: contrasta con el servidor y pone en pantalla SIN guardar; luego Guardar publica', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  escribirPeriodo(v, 103, 1, 'p', 77);
+  v.inst.desmontar();
+  v = montarVista(PER, w);
+  const gets = servidor.gets;
+  await pulsarAviso(v, 'Recuperar borrador');
+  si(servidor.gets === gets + 1, 'contrastó con el servidor');
+  igual(servidor.posts.length, 0, 'recuperar no publica');
+  const c = celdaPeriodo(v, 101, 1, 'p');
+  igual([c.props.value, c.props['data-sin-guardar'], !!c.props.disabled], [88, 'si', false], 'en pantalla, sin guardar, editable');
+  igual(editadasEnPantalla(v), 2, 'dos pendientes');
+  si(/recuperado: 2 casilla/.test(mensaje(v).texto) && /SIN guardar/.test(mensaje(v).texto), mensaje(v)?.texto);
+  await guardar(v);
+  igual(servidor.posts.length, 2, 'ahora sí se envió');
+  igual(notas.get('101|1|p1'), 88, 'publicada');
+  igual(guardado(), null, 'borrador vacío tras confirmar todo');
+});
+
+await prueba('Descartarlo: borra el borrador local; el servidor no cambia', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  v.inst.desmontar();
+  v = montarVista(PER, w);
+  await pulsarAviso(v, 'Descartarlo');
+  igual(guardado(), null, 'borrador borrado');
+  igual(notas.get('101|1|p1'), 80, 'servidor intacto');
+  igual(servidor.posts.length, 0, 'sin POST');
+  si(!celdaPeriodo(v, 101, 1, 'p').props.disabled, 'se puede volver a escribir');
+  si(w.confirms.some(t => /Descartar el borrador/.test(t)), 'pidió confirmación');
+});
+
+await prueba('Descartarlo con «Cancelar» en la confirmación: el borrador sigue', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  v.inst.desmontar();
+  v = montarVista(PER, w);
+  w.confirmar = false;
+  await pulsarAviso(v, 'Descartarlo');
+  si(guardado() && borradorDe(v).pendiente, 'el borrador debe seguir');
+});
+
+await prueba('cambio de curso: el borrador de otro curso no aparece; al volver, se ofrece el suyo', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  v.inst.desmontar();
+  const CTX2 = { ...CTX, cursoId: 32 };
+  v = montarVista(PER, w, { ctx: CTX2 });
+  si(!borradorDe(v).pendiente, 'otro curso: sin borrador');
+  escribirPeriodo(v, 102, 1, 'p', 70);
+  si(guardado(CTX2) && guardado().entradas['101|1|p1'], 'dos borradores separados');
+  v.inst.desmontar();
+  v = montarVista(PER, w);
+  igual(Object.keys(borradorDe(v).pendiente.entradas), ['101|1|p1'], 'vuelve el del curso 31');
+});
+
+await prueba('otra asignatura u otro año escolar: borradores separados', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  v.inst.desmontar();
+  for (const c of [{ ...CTX, asignaturaId: 10 }, { ...CTX, ano: 'S-2027' }]) {
+    v = montarVista(PER, w, { ctx: c });
+    si(!borradorDe(v).pendiente, `no debe aparecer en ${JSON.stringify(c)}`);
+    v.inst.desmontar();
+  }
+});
+
+await prueba('cambio de vista: lo escrito por período se recupera en la vista por competencia', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 2, 'p', 75);
+  irAPeriodo(v, 3);
+  escribirPeriodo(v, 101, 2, 'p', 64);
+  v.inst.desmontar();
+  v = montarVista(COMP, w);
+  await pulsarAviso(v, 'Recuperar borrador');
+  igual([celdaCompetencia(v, 101, 2, 'p1').props.value, celdaCompetencia(v, 101, 2, 'p3').props.value], [75, 64], 'valores');
+  igual(celdaCompetencia(v, 101, 2, 'p3').props['data-sin-guardar'], 'si', 'marcadas sin guardar');
+  await guardar(v);
+  igual([notas.get('101|2|p1'), notas.get('101|2|p3')], [75, 64], 'publicadas');
+  igual(guardado(), null, 'borrador vacío');
+});
+
+console.log('\n3. Cambio de usuario');
+await prueba('otro maestro (u otro colegio) en el mismo navegador no ve ni recupera el borrador', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  v.inst.desmontar();
+  for (const c of [{ ...CTX, usuarioId: 502 }, { ...CTX, colegioId: 8 }]) {
+    v = montarVista(PER, w, { ctx: c });
+    si(!borradorDe(v).pendiente, 'no debe ofrecerse');
+    escribirPeriodo(v, 101, 1, 'p', 50);
+    v.inst.desmontar();
+  }
+  igual(guardado().entradas['101|1|p1'].valor, 88, 'el borrador del primer maestro sigue intacto');
+});
+
+await prueba('un borrador manipulado con OTRO contexto dentro de la clave se ignora', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  mundo.datos.set(clave(), JSON.stringify({ v: 1, ctx: { ...CTX, usuarioId: 999 }, actualizado: '', pestana: 'x',
+    entradas: { '101|1|p1': { est: 101, comp: 1, campo: 'p1', valor: 10, base: 80, periodo: 1, editado: '' } } }));
+  const v = montarVista(PER, w);
+  si(!borradorDe(v).pendiente, 'no debe ofrecerse');
+});
+
+await prueba('vista de solo lectura (sin contexto): no escribe nada en el navegador', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'), { ctx: null, puedeEditar: false });
+  igual(mundo.datos.size, 0, 'nada guardado');
+  const a = avisos(v);
+  igual(a.arbol, null, 'sin avisos');
+});
+
+console.log('\n4. Dos pestañas');
+await prueba('B abre con A editando: B ofrece el borrador y lo actualiza mientras A escribe', async () => {
+  reiniciar();
+  const A = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(A, 101, 1, 'p', 88);
+  const Bv = montarVista(PER, crearVentana('B'));
+  igual(Object.keys(borradorDe(Bv).pendiente.entradas), ['101|1|p1'], 'B lo ofrece');
+  escribirPeriodo(A, 102, 1, 'p', 69);
+  await esperar();
+  igual(Object.keys(borradorDe(Bv).pendiente.entradas).sort(), ['101|1|p1', '102|1|p1'], 'B ve lo último');
+  si(!borradorDe(A).otraPestana, 'A aún no recibe aviso');
+});
+
+await prueba('B recupera: A deja de escribir el borrador y lo advierte; nada se mezcla ni se pierde de la pantalla de A', async () => {
+  reiniciar();
+  const A = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(A, 101, 1, 'p', 88);
+  const Bv = montarVista(PER, crearVentana('B'));
+  await pulsarAviso(Bv, 'Recuperar borrador');
+  escribirPeriodo(Bv, 103, 1, 'p', 91);
+  await esperar();
+  const bA = borradorDe(A);
+  si(bA.otraPestana, 'A debe mostrar el aviso de otra pestaña');
+  si(!bA.persistible && A.edicion.borrador === false, 'A ya no promete borrador');
+  escribirPeriodo(A, 102, 1, 'p', 50);   // A sigue escribiendo
+  await esperar();
+  const g = guardado();
+  igual(Object.keys(g.entradas).sort(), ['101|1|p1', '103|1|p1'], 'el borrador es el de B, sin lo de A');
+  igual(celdaPeriodo(A, 102, 1, 'p').props.value, 50, 'A conserva lo suyo en pantalla');
+  const a = avisos(A);
+  si(texto(a.arbol).includes('otra pestaña'), 'texto del aviso');
+});
+
+await prueba('dos pestañas que guardan la misma casilla: la segunda ve el conflicto en vez de sobrescribir', async () => {
+  reiniciar();
+  const A = montarVista(PER, crearVentana('A'));
+  const Bv = montarVista(PER, crearVentana('B'));
+  escribirPeriodo(A, 101, 1, 'p', 88);
+  await esperar();
+  await pulsarAviso(Bv, 'Descartarlo');   // B había visto el borrador de A; lo ignora
+  escribirPeriodo(Bv, 101, 1, 'p', 95);
+  await guardar(A);
+  igual(notas.get('101|1|p1'), 88, 'A publicó');
+  await guardar(Bv);
+  igual(notas.get('101|1|p1'), 88, 'B NO sobrescribió');
+  const bB = borradorDe(Bv);
+  igual(bB.conflictos.map(c => [c.entrada.valor, c.actual, c.entrada.base]), [[95, 88, 80]], 'conflicto visible en B');
+});
+
+console.log('\n5. Pérdida de conexión');
+await prueba('Recuperar sin conexión: no aplica nada, el borrador sigue y se puede reintentar', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  v.inst.desmontar();
+  v = montarVista(PER, w);
+  servidor.red = false;
+  await pulsarAviso(v, 'Recuperar borrador');
+  si(borradorDe(v).pendiente, 'sigue pendiente');
+  si(mensaje(v).tipo === 'error' && /No se pudo comprobar/.test(mensaje(v).texto), mensaje(v)?.texto);
+  si(guardado().entradas['101|1|p1'], 'borrador intacto');
+  servidor.red = true;
+  await pulsarAviso(v, 'Recuperar borrador');
+  igual(celdaPeriodo(v, 101, 1, 'p').props.value, 88, 'al reintentar, se recupera');
+});
+
+await prueba('Guardar sin conexión: no se envía nada; lo escrito sigue en pantalla y en el borrador', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  servidor.red = false;
+  await guardar(v);
+  igual(servidor.posts.length, 0, 'no se intentó publicar sin contrastar');
+  si(/no se envió nada/.test(mensaje(v).texto), mensaje(v)?.texto);
+  igual(guardado().entradas['101|1|p1'].valor, 88, 'borrador intacto');
+  igual(editadasEnPantalla(v), 1, 'sigue pendiente en pantalla');
+});
+
+await prueba('la conexión cae a mitad del guardado: se quitan solo las confirmadas', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  escribirPeriodo(v, 102, 1, 'p', 72);
+  const postOriginal = servidor.post;
+  let n = 0;
+  // La 2.ª petición no llega al servidor (sin respuesta).
+  servidor.post = (b) => { if (++n === 2) throw Object.assign(new Error('Network Error'), { isAxiosError: true }); return postOriginal(b); };
+  await guardar(v);
+  servidor.post = postOriginal;
+  igual([notas.get('101|1|p1'), notas.get('102|1|p1')], [88, 65], 'servidor: una sí, otra no');
+  const g = guardado();
+  igual(Object.keys(g.entradas), ['102|1|p1'], 'queda solo la no confirmada');
+  igual(editadasEnPantalla(v), 1, 'una pendiente en pantalla');
+});
+
+await prueba('respuesta perdida (el servidor sí guardó): al reintentar se confirma sin volver a enviar', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  guardarYPerderRespuesta = true;
+  await guardar(v);
+  guardarYPerderRespuesta = false;
+  si(guardado().entradas['101|1|p1'], 'sin confirmación: se conserva');
+  const posts = servidor.posts.length;
+  await guardar(v);
+  igual(servidor.posts.length, posts, 'no se reenvía: el servidor ya lo tiene');
+  igual(guardado(), null, 'confirmado: fuera del borrador');
+  si(/ya estaban guardadas/.test(mensaje(v).texto), mensaje(v)?.texto);
+});
+
+console.log('\n6. Guardado parcial');
+await prueba('por período: guardada sale; rechazada e ignorada (período cerrado) se quedan', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 88);      // se guarda
+  escribirPeriodo(v, 102, 1, 'p', 72);      // rechazada
+  irAPeriodo(v, 2);
+  escribirPeriodo(v, 103, 1, 'p', 66);      // período 2 se cierra antes de guardar → ignorada
+  rechazar = new Set([102]); cerrados = new Set([2]);
+  await guardar(v);
+  igual(Object.keys(guardado().entradas).sort(), ['102|1|p1', '103|1|p2'], 'quedan rechazada e ignorada');
+  igual(notas.get('101|1|p1'), 88, 'la guardada está');
+  si(mensaje(v).tipo === 'error', 'mensaje de error por la rechazada');
+});
+
+await prueba('por competencia: misma regla, casilla a casilla dentro de una misma competencia', async () => {
+  reiniciar();
+  const v = montarVista(COMP, crearVentana('A'));
+  escribirCompetencia(v, 101, 1, 'p1', 88);
+  escribirCompetencia(v, 101, 1, 'p2', 77);   // período 2 cerrado → ignorada
+  escribirCompetencia(v, 102, 1, 'p1', 72);   // rechazada
+  rechazar = new Set([102]); cerrados = new Set([2]);
+  await guardar(v);
+  igual(Object.keys(guardado().entradas).sort(), ['101|1|p2', '102|1|p1'], 'quedan las no confirmadas');
+  igual(notas.get('101|1|p1'), 88, 'p1 guardada');
+  igual(notas.has('101|1|p2'), false, 'p2 no');
+});
+
+for (const repintar of [false, true]) await prueba(`lo escrito DESPUÉS de enviar (durante el guardado) no se borra del borrador${repintar ? ' (con repintado intermedio)' : ''}`, async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  const input = celdaPeriodo(v, 101, 1, 'p');
+  usar(v.ventana);
+  const b = nodos(pintar(v)).find(n => typeof n.type === 'function' && n.props?.onClick && texto(n.props.children).startsWith('Guardar ('));
+  const p = b.props.onClick();
+  // Mientras se espera al servidor llega otro valor a la casilla (la pantalla
+  // la deshabilita; se usa el manejador capturado antes para forzar el caso).
+  input.props.onChange({ target: { value: '89' } });
+  if (repintar) pintar(v);
+  await p; await esperar(); pintar(v);
+  igual(notas.get('101|1|p1'), 88, 'se publicó lo enviado');
+  igual([guardado().entradas['101|1|p1'].valor, guardado().entradas['101|1|p1'].base], [89, 88], 'lo posterior sigue, con base = lo guardado');
+  await guardar(v);
+  igual(notas.get('101|1|p1'), 89, 'el siguiente guardado no lo toma por conflicto');
+  igual(guardado(), null, 'confirmado: fuera');
+});
+
+console.log('\n7. Almacenamiento lleno o bloqueado');
+await prueba('lleno al escribir: aviso claro; el padre ya no promete borrador; lo escrito sigue en pantalla', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  mundo.lleno = true;
+  escribirPeriodo(v, 102, 1, 'p', 72);
+  const b = borradorDe(v);
+  igual(b.almacen, 'lleno', 'estado lleno');
+  si(v.edicion.borrador === false, 'el padre debe avisar que se perderá');
+  const a = avisos(v);
+  si(texto(a.arbol).includes('no tiene espacio para guardar el borrador'), 'texto lleno');
+  si(texto(a.arbol).includes('se perderá'), 'advierte la pérdida');
+  si(!texto(a.arbol).includes('se conserva como borrador'), 'no promete conservar');
+  igual(editadasEnPantalla(v), 2, 'en pantalla');
+  mundo.lleno = false;
+  escribirPeriodo(v, 103, 1, 'p', 60);
+  igual(borradorDe(v).almacen, 'ok', 'al haber espacio se vuelve a guardar');
+  igual(Object.keys(guardado().entradas).length, 3, 'las tres');
+});
+
+await prueba('lleno al entrar: avisa; el borrador anterior aún se ofrece', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  v.inst.desmontar();
+  mundo.lleno = true;
+  v = montarVista(PER, w);
+  const b = borradorDe(v);
+  igual(b.almacen, 'lleno', 'estado');
+  si(b.pendiente, 'se ofrece el anterior');
+});
+
+await prueba('almacenamiento bloqueado (modo privado/política): avisa; nada se rompe', async () => {
+  reiniciar();
+  mundo.bloqueado = true;
+  const v = montarVista(PER, crearVentana('A'));
+  igual(borradorDe(v).almacen, 'no_disponible', 'estado');
+  escribirPeriodo(v, 101, 1, 'p', 88);
+  si(v.edicion.borrador === false, 'sin promesa de borrador');
+  si(texto(avisos(v).arbol).includes('no permite guardar el borrador'), 'texto');
+  await guardar(v);
+  igual(notas.get('101|1|p1'), 88, 'guardar sigue funcionando');
+});
+
+console.log('\n8. Conflicto con una nota modificada desde otra sesión');
+await prueba('al guardar: la casilla cambiada en el servidor NO se envía; se muestra el conflicto; el resto sí', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 90);      // base 80
+  escribirPeriodo(v, 103, 1, 'p', 70);
+  otraSesion(101, 1, 'p1', 85);              // otra sesión
+  await guardar(v);
+  igual(servidor.posts.map(p => p.estudiante_id), [103], 'solo se envió la casilla sin conflicto');
+  igual(notas.get('101|1|p1'), 85, 'no se sobrescribió');
+  const b = borradorDe(v);
+  igual(b.conflictos.map(c => [c.entrada.valor, c.actual, c.entrada.base, c.enPantalla]), [[90, 85, 80, true]], 'conflicto');
+  igual(Object.keys(guardado().entradas), ['101|1|p1'], 'el conflicto se conserva en el borrador');
+  si(mensaje(v).tipo === 'warning' && /cambiaron en el servidor/.test(mensaje(v).texto), mensaje(v)?.texto);
+  const a = avisos(v);
+  si(texto(a.arbol).includes('Conflictos') && texto(a.arbol).includes('Ana Sintética'), 'tabla de conflictos');
+});
+
+await prueba('«Mantener el mío»: el siguiente Guardar lo envía (con la nueva base)', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 90);
+  otraSesion(101, 1, 'p1', 85);
+  await guardar(v);
+  await pulsarAviso(v, 'Mantener el mío');
+  igual(borradorDe(v).conflictos.length, 0, 'resuelto');
+  igual(guardado().entradas['101|1|p1'].base, 85, 'nueva base');
+  await guardar(v);
+  igual(notas.get('101|1|p1'), 90, 'ahora sí');
+  igual(guardado(), null, 'fuera del borrador');
+});
+
+await prueba('«Mantener el mío» y OTRA sesión vuelve a cambiarla: nuevo conflicto, sin sobrescribir', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 90);
+  otraSesion(101, 1, 'p1', 85);
+  await guardar(v);
+  await pulsarAviso(v, 'Mantener el mío');
+  otraSesion(101, 1, 'p1', 86);
+  await guardar(v);
+  igual(notas.get('101|1|p1'), 86, 'no se sobrescribió');
+  igual(borradorDe(v).conflictos.map(c => c.actual), [86], 'nuevo conflicto');
+});
+
+await prueba('«Usar el del servidor»: se quita de pantalla y del borrador; el servidor queda igual', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 90);
+  otraSesion(101, 1, 'p1', 85);
+  await guardar(v);
+  await pulsarAviso(v, 'Usar el del servidor');
+  igual(guardado(), null, 'borrador vacío');
+  igual(editadasEnPantalla(v), 0, 'nada pendiente');
+  igual(notas.get('101|1|p1'), 85, 'servidor igual');
+});
+
+await prueba('al recuperar: la cambiada en otra sesión queda como conflicto (fuera de pantalla); las demás se aplican', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 90);
+  escribirPeriodo(v, 102, 1, 'p', 75);
+  v.inst.desmontar();
+  otraSesion(101, 1, 'p1', 85);
+  v = montarVista(PER, w);
+  await pulsarAviso(v, 'Recuperar borrador');
+  const b = borradorDe(v);
+  igual(b.conflictos.map(c => [c.entrada.est, c.entrada.valor, c.actual, c.enPantalla]), [[101, 90, 85, false]], 'conflicto');
+  igual(celdaPeriodo(v, 101, 1, 'p').props.value, 85, 'en pantalla: lo del servidor');
+  igual(celdaPeriodo(v, 102, 1, 'p').props.value, 75, 'la otra sí');
+  igual(Object.keys(guardado().entradas).sort(), ['101|1|p1', '102|1|p1'], 'el conflicto sigue en el borrador');
+  await guardar(v);
+  igual(notas.get('101|1|p1'), 85, 'guardar no toca la casilla en conflicto');
+  igual(Object.keys(guardado().entradas), ['101|1|p1'], 'solo queda el conflicto');
+  await pulsarAviso(v, 'Mantener el mío');
+  igual(celdaPeriodo(v, 101, 1, 'p').props.value, 90, 'vuelve a pantalla');
+  await guardar(v);
+  igual(notas.get('101|1|p1'), 90, 'publicada por decisión del maestro');
+});
+
+await prueba('al recuperar: casilla que ya tiene ese valor en el servidor no se ofrece', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 101, 1, 'p', 90);
+  v.inst.desmontar();
+  otraSesion(101, 1, 'p1', 90);
+  v = montarVista(PER, w);
+  await pulsarAviso(v, 'Recuperar borrador');
+  igual(editadasEnPantalla(v), 0, 'nada pendiente');
+  igual(guardado(), null, 'borrador vacío');
+});
+
+await prueba('estudiante que ya no está en la lista: se conserva aparte y se puede descartar', async () => {
+  reiniciar();
+  const w = crearVentana('A');
+  let v = montarVista(PER, w);
+  escribirPeriodo(v, 103, 1, 'p', 70);
+  v.inst.desmontar();
+  alumnos = ALUMNOS.filter(a => a.id !== 103);
+  v = montarVista(PER, w);
+  await pulsarAviso(v, 'Recuperar borrador');
+  igual(borradorDe(v).desaparecidas.map(e => e.est), [103], 'aparte');
+  si(guardado().entradas['103|1|p1'], 'se conserva');
+  await pulsarAviso(v, 'Descartar');
+  igual(guardado(), null, 'descartada');
+});
+
+await prueba('cambió el año escolar activo en el servidor: no se recupera ni se guarda con ese borrador', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 90);
+  servidor.ano = 'S-2027';
+  await guardar(v);
+  igual(servidor.posts.length, 0, 'no se envió');
+  si(guardado(), 'se conserva');
+});
+
+console.log('\n9. Avisos (texto)');
+await prueba('nota de alcance: «solo en este navegador»; nunca promete recuperar si se borran los datos', async () => {
+  reiniciar();
+  const v = montarVista(PER, crearVentana('A'));
+  escribirPeriodo(v, 101, 1, 'p', 90);
+  const t = texto(avisos(v).arbol);
+  si(/solo en este navegador/.test(t) && /Si se borran los datos del navegador, se pierde/.test(t), t);
+});
+
+console.log(`\n${ok} pasan, ${fallos.length} fallan`);
+if (fallos.length) process.exit(1);
