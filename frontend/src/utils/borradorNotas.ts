@@ -24,6 +24,16 @@
  * se pisan aunque el evento `storage` llegue tarde. Al recuperar se combinan
  * todas las claves del contexto; si la misma casilla tiene valores distintos en
  * dos borradores, se conservan ambos («divergentes») hasta que el maestro elija.
+ *
+ * Limpieza sin carreras: localStorage no tiene «comprobar y borrar» atómico.
+ * Por eso quien recupera o descarta NO borra a ciegas las claves ajenas: anota
+ * en la suya qué VERSIÓN exacta (firma del contenido) de cada una absorbió
+ * («absorbidas»). Una versión absorbida deja de ofrecerse; si su pestaña escribe
+ * después, la firma cambia y vuelve a ofrecerse. Solo se borra físicamente la
+ * clave de una pestaña CERRADA: cada pestaña retiene, mientras está abierta, un
+ * candado Web Locks con el nombre de su clave y solo escribe teniéndolo; si el
+ * candado está libre, nadie puede escribir esa clave y comprobar+borrar dentro
+ * del candado es seguro. Sin Web Locks, nunca se borra una clave ajena.
  */
 
 export type CampoNota = 'p1' | 'rp1' | 'p2' | 'rp2' | 'p3' | 'rp3' | 'p4' | 'rp4';
@@ -59,6 +69,8 @@ export interface Borrador {
   entradas: Record<string, EntradaBorrador>;
   /** Casillas con valores distintos en borradores de distintas pestañas, aún sin elegir. */
   divergentes?: Record<string, EntradaBorrador[]>;
+  /** Versiones de borradores ajenos ya absorbidas aquí: clave → firma del contenido. */
+  absorbidas?: Record<string, string>;
 }
 
 export interface Almacen {
@@ -69,7 +81,14 @@ export interface Almacen {
   key(i: number): string | null;
 }
 
-export type ResultadoEscritura = { ok: true } | { ok: false; motivo: 'lleno' | 'no_disponible' };
+export type ResultadoEscritura = { ok: true; firma: string | null } | { ok: false; motivo: 'lleno' | 'no_disponible' };
+
+/** Firma del texto guardado (FNV-1a de 32 bits + longitud): identifica una VERSIÓN. */
+export function firmaDe(crudo: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < crudo.length; i++) { h ^= crudo.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return `${h.toString(16)}-${crudo.length}`;
+}
 
 const PREFIJO = 'educaone:borrador-notas:v1';
 
@@ -145,9 +164,14 @@ export function interpretarBorrador(crudo: string | null, ctx: ContextoBorrador)
         .map(e => ({ ...e, periodo: periodoDe(e.campo), editado: String(e.editado || '') }));
       if (ok.length) divergentes[claveCasilla(ok[0].est, ok[0].comp, ok[0].campo)] = ok;
     }
-    if (!Object.keys(entradas).length && !Object.keys(divergentes).length) return null;
+    const absorbidas: Record<string, string> = {};
+    for (const [k, f] of Object.entries(b.absorbidas || {})) {
+      if (typeof f === 'string' && esClaveDelContexto(k, ctx)) absorbidas[k] = f;
+    }
+    if (!Object.keys(entradas).length && !Object.keys(divergentes).length && !Object.keys(absorbidas).length) return null;
     return { v: 1, ctx: b.ctx, actualizado: String(b.actualizado || ''), pestana: String(b.pestana || ''), entradas,
-      ...(Object.keys(divergentes).length ? { divergentes } : {}) };
+      ...(Object.keys(divergentes).length ? { divergentes } : {}),
+      ...(Object.keys(absorbidas).length ? { absorbidas } : {}) };
   } catch {
     return null;
   }
@@ -157,25 +181,27 @@ export function interpretarBorrador(crudo: string | null, ctx: ContextoBorrador)
  *  la clave de otra pestaña. */
 export function escribirBorrador(alm: Almacen | null | undefined, ctx: ContextoBorrador,
   entradas: Record<string, EntradaBorrador>, pestana: string, ahora = new Date(),
-  divergentes: Record<string, EntradaBorrador[]> = {}): ResultadoEscritura {
+  divergentes: Record<string, EntradaBorrador[]> = {}, absorbidas: Record<string, string> = {}): ResultadoEscritura {
   if (!alm) return { ok: false, motivo: 'no_disponible' };
   const k = clavePestana(ctx, pestana);
   try {
-    if (!Object.keys(entradas).length && !Object.keys(divergentes).length) {
+    if (!Object.keys(entradas).length && !Object.keys(divergentes).length && !Object.keys(absorbidas).length) {
       alm.removeItem(k);
-      return { ok: true };
+      return { ok: true, firma: null };
     }
     const b: Borrador = { v: 1, ctx, actualizado: ahora.toISOString(), pestana, entradas,
-      ...(Object.keys(divergentes).length ? { divergentes } : {}) };
-    alm.setItem(k, JSON.stringify(b));
-    return { ok: true };
+      ...(Object.keys(divergentes).length ? { divergentes } : {}),
+      ...(Object.keys(absorbidas).length ? { absorbidas } : {}) };
+    const crudo = JSON.stringify(b);
+    alm.setItem(k, crudo);
+    return { ok: true, firma: firmaDe(crudo) };
   } catch (e) {
     return { ok: false, motivo: esCuotaLlena(e) ? 'lleno' : 'no_disponible' };
   }
 }
 
-/** Un borrador guardado, con su clave y el texto exacto leído. */
-export interface BorradorLeido { clave: string; crudo: string; borrador: Borrador }
+/** Un borrador guardado, con su clave, el texto exacto leído y su firma. */
+export interface BorradorLeido { clave: string; crudo: string; firma: string; borrador: Borrador }
 
 /** Todos los borradores del contexto (de todas las pestañas). */
 export function leerBorradores(alm: Almacen | null | undefined, ctx: ContextoBorrador): BorradorLeido[] {
@@ -187,7 +213,7 @@ export function leerBorradores(alm: Almacen | null | undefined, ctx: ContextoBor
     for (const k of claves.sort()) {
       const crudo = alm.getItem(k);
       const b = interpretarBorrador(crudo, ctx);
-      if (b && crudo) out.push({ clave: k, crudo, borrador: b });
+      if (b && crudo) out.push({ clave: k, crudo, firma: firmaDe(crudo), borrador: b });
     }
   } catch {
     return out;
@@ -195,24 +221,32 @@ export function leerBorradores(alm: Almacen | null | undefined, ctx: ContextoBor
   return out;
 }
 
-/** Borra claves concretas. Con `siIgual`, solo si su texto no cambió desde que se leyó. */
-export function borrarClaves(alm: Almacen | null | undefined, claves: { clave: string; crudo?: string }[]): boolean {
-  if (!alm) return false;
-  let ok = true;
-  for (const c of claves) {
-    try {
-      if (c.crudo !== undefined && alm.getItem(c.clave) !== c.crudo) continue; // cambió: no se toca
-      alm.removeItem(c.clave);
-    } catch {
-      ok = false;
-    }
-  }
-  return ok;
+/** Candados entre pestañas (subconjunto de la API Web Locks). */
+export interface GestorCandados {
+  request(nombre: string, opciones: { ifAvailable: true }, cb: (candado: unknown | null) => unknown): Promise<unknown>;
+  request(nombre: string, cb: (candado: unknown | null) => unknown): Promise<unknown>;
 }
 
-/** Borra TODOS los borradores del contexto (todas las pestañas). */
-export function borrarBorrador(alm: Almacen | null | undefined, ctx: ContextoBorrador): boolean {
-  return borrarClaves(alm, leerBorradores(alm, ctx).map(b => ({ clave: b.clave })));
+/** Borra las claves ajenas SOLO si su pestaña está cerrada (candado libre) y su
+ *  contenido sigue siendo la versión absorbida. Sin candados no borra nada.
+ *  Nunca puede eliminar una edición posterior: la pestaña dueña solo escribe
+ *  teniendo su candado, y aquí se comprueba y se borra teniéndolo nosotros. */
+export async function borrarSiAbandonadas(alm: Almacen | null | undefined, candados: GestorCandados | null | undefined,
+  items: { clave: string; firma: string }[]): Promise<number> {
+  if (!alm || !candados) return 0;
+  let borradas = 0;
+  for (const it of items) {
+    try {
+      await candados.request(it.clave, { ifAvailable: true }, (candado) => {
+        if (!candado) return;                       // la pestaña sigue abierta: no se toca
+        const actual = alm.getItem(it.clave);
+        if (actual !== null && firmaDe(actual) === it.firma) { alm.removeItem(it.clave); borradas++; }
+      });
+    } catch {
+      // sin candado o sin almacenamiento: se deja como está (queda marcada como absorbida)
+    }
+  }
+  return borradas;
 }
 
 export interface Divergente {
@@ -224,6 +258,8 @@ export interface Divergente {
 export interface Combinado {
   /** Una entrada por casilla (los borradores coinciden en el valor). */
   unicas: EntradaBorrador[];
+  /** Borradores que se tuvieron en cuenta (sin las versiones ya absorbidas). */
+  vigentes: BorradorLeido[];
   divergentes: Divergente[];
   claves: string[];
   actualizado: string;
@@ -233,9 +269,21 @@ export interface Combinado {
 /** Junta los borradores de varias pestañas sin perder nada: si una casilla tiene
  *  valores distintos, queda como divergente con todas sus opciones. */
 export function combinar(bs: BorradorLeido[]): Combinado {
+  // Versiones absorbidas por OTRO borrador: no se vuelven a ofrecer.
+  const marcas = new Map<string, Set<string>>();
+  for (const b of bs) {
+    for (const [k, f] of Object.entries(b.borrador.absorbidas || {})) {
+      if (k === b.clave) continue;
+      if (!marcas.has(k)) marcas.set(k, new Set());
+      marcas.get(k)!.add(f);
+    }
+  }
+  const vigentes = bs.filter(b => !marcas.get(b.clave)?.has(b.firma));
   const grupos = new Map<string, EntradaBorrador[]>();
   let actualizado = '';
-  for (const { borrador } of bs) {
+  for (const { borrador } of vigentes) {
+    const conContenido = Object.keys(borrador.entradas).length || Object.keys(borrador.divergentes || {}).length;
+    if (!conContenido) continue;
     if (borrador.actualizado > actualizado) actualizado = borrador.actualizado;
     const todas = [...Object.values(borrador.entradas), ...Object.values(borrador.divergentes || {}).flat()];
     for (const e of todas) {
@@ -252,7 +300,8 @@ export function combinar(bs: BorradorLeido[]): Combinado {
     if (opciones.length === 1) unicas.push(opciones[0]);
     else divergentes.push({ clave: k, opciones });
   }
-  return { unicas, divergentes, claves: [...grupos.keys()].sort(), actualizado, pestanas: bs.length };
+  const pestanas = vigentes.filter(b => Object.keys(b.borrador.entradas).length || Object.keys(b.borrador.divergentes || {}).length).length;
+  return { unicas, vigentes, divergentes, claves: [...grupos.keys()].sort(), actualizado, pestanas };
 }
 
 /** Valor actual del servidor de una casilla; `undefined` si el estudiante no está en la lista. */

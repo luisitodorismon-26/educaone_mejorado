@@ -14,9 +14,23 @@ import * as B from '../../../utils/borradorNotas';
 // iniciar otra operación o que cambie el borrador ofrecido (otra pestaña)
 // avanza la generación; una respuesta que llega con un número viejo se descarta
 // sin tocar la pantalla ni el almacenamiento.
+//
+// Limpieza entre pestañas (ver utils): esta vista retiene un candado Web Locks
+// con el nombre de su clave mientras está abierta y solo escribe teniéndolo.
+// Al recuperar o descartar NO se borran a ciegas las claves ajenas: se anota su
+// versión como absorbida y solo se borran las de pestañas cerradas (candado
+// libre) cuyo contenido siga siendo esa versión.
 // ════════════════════════════════════════════════════════════════════
 
 const nuevoId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
+const candadosLocales = (): B.GestorCandados | null => {
+  try {
+    return ((window as unknown as { navigator?: { locks?: B.GestorCandados } }).navigator?.locks) || null;
+  } catch {
+    return null;
+  }
+};
 
 const almacenLocal = (): B.Almacen | null => {
   try {
@@ -85,28 +99,62 @@ export function useBorradorNotas(ctx: B.ContextoBorrador | null, estudiantes: Fi
   const nueva = () => ++gen.current;
   /** Último estado del servidor contrastado (para elegir entre divergentes). */
   const ultimoServidor = useRef<B.ValorServidor | null>(null);
+  /** Versiones de borradores ajenos absorbidas aquí (clave → firma). */
+  const absorbidasRef = useRef<Record<string, string>>({});
+  /** Firma de lo último que escribió esta vista en su clave. */
+  const ultimaFirma = useRef<string | null>(null);
+  /** Candado propio: hay Web Locks y ya lo tenemos (solo entonces se escribe). */
+  const candado = useRef<{ hay: boolean; listo: boolean; diferido: boolean; soltar: (() => void) | null }>(
+    { hay: false, listo: false, diferido: false, soltar: null });
 
   const setDivergentes = useCallback(() => {
     setDivergentesEstado(Object.entries(divergentesRef.current).map(([clave, opciones]) => ({ clave, opciones })));
   }, []);
 
-  /** Escribe la clave PROPIA de esta vista. Nunca la de otra pestaña. */
+  /** Escribe la clave PROPIA de esta vista. Nunca la de otra pestaña. Con Web
+   *  Locks, solo teniendo el candado propio (si aún no, se escribe al obtenerlo). */
   const persistir = useCallback((): boolean => {
     const c = ctxRef.current;
     if (!c || !decidido.current) return false;
-    const r = B.escribirBorrador(almacenLocal(), c, { ...retenidas.current, ...escritas.current }, idRef.current,
-      new Date(), divergentesRef.current);
+    if (candado.current.hay && !candado.current.listo) { candado.current.diferido = true; return false; }
+    const alm = almacenLocal();
+    // Las marcas de claves que ya no existen sobran.
+    const absorbidas: Record<string, string> = {};
+    for (const [k, f] of Object.entries(absorbidasRef.current)) {
+      try { if (alm && alm.getItem(k) !== null) absorbidas[k] = f; } catch { absorbidas[k] = f; }
+    }
+    absorbidasRef.current = absorbidas;
+    const r = B.escribirBorrador(alm, c, { ...retenidas.current, ...escritas.current }, idRef.current,
+      new Date(), divergentesRef.current, absorbidas);
     setAlmacen(r.ok ? 'ok' : r.motivo);
+    if (r.ok) ultimaFirma.current = r.firma;
     return r.ok;
   }, []);
 
-  /** Ofrece lo que haya guardado (sin aplicar nada). */
+  /** Ofrece lo que haya guardado (sin aplicar nada). Las versiones ya absorbidas no cuentan. */
   const ofrecer = useCallback((bs: B.BorradorLeido[]) => {
-    if (!bs.length) { setPendiente(null); decidido.current = true; return; }
     const m = B.combinar(bs);
+    if (!m.claves.length) { setPendiente(null); decidido.current = true; return; }
     setPendiente({ casillas: m.claves, actualizado: m.actualizado, pestanas: m.pestanas });
     decidido.current = false;
   }, []);
+
+  /** Tras recuperar o descartar: marca como absorbidas las versiones ajenas leídas
+   *  (y conserva las marcas que traían), escribe la clave propia y, solo si se pudo,
+   *  intenta borrar las de pestañas CERRADAS. Nunca borra una versión posterior. */
+  const absorber = useCallback((c: B.ContextoBorrador, bs: B.BorradorLeido[]) => {
+    const propia = B.clavePestana(c, idRef.current);
+    const ajenas = bs.filter(b => b.clave !== propia);
+    const marcas: Record<string, string> = {};
+    for (const b of ajenas) for (const [k, f] of Object.entries(b.borrador.absorbidas || {})) if (k !== propia) marcas[k] = f;
+    for (const b of ajenas) marcas[b.clave] = b.firma;
+    absorbidasRef.current = marcas;
+    if (!persistir()) return;     // sin espacio (o sin candado aún): no se borra nada ajeno
+    const alm = almacenLocal();
+    const mi = gen.current;
+    void B.borrarSiAbandonadas(alm, candadosLocales(), ajenas.map(b => ({ clave: b.clave, firma: b.firma })))
+      .then(n => { if (n && mi === gen.current) persistir(); });   // quita las marcas que ya sobran
+  }, [persistir]);
 
   // Al entrar (o cambiar de curso/asignatura/usuario/año): ¿hay borrador?
   useEffect(() => {
@@ -121,14 +169,37 @@ export function useBorradorNotas(ctx: B.ContextoBorrador | null, estudiantes: Fi
     setConflictos([]);
     setDesaparecidas([]);
     setDivergentes();
+    absorbidasRef.current = {};
+    ultimaFirma.current = null;
     if (!ctx) { setPendiente(null); decidido.current = true; return () => { nueva(); }; }
+    // Candado propio mientras esta vista esté abierta (Web Locks). Sin él no se escribe.
+    const locks = candadosLocales();
+    const estadoCandado = { hay: !!locks, listo: false, diferido: false, soltar: null as (() => void) | null };
+    candado.current = estadoCandado;
+    if (locks) {
+      void locks.request(B.clavePestana(ctx, idRef.current), () => new Promise<void>(soltar => {
+        estadoCandado.soltar = soltar;
+        if (candado.current !== estadoCandado) { soltar(); return; }   // ya se desmontó
+        estadoCandado.listo = true;
+        if (estadoCandado.diferido) { estadoCandado.diferido = false; persistir(); }
+      })).catch(() => {
+        // Sin candado utilizable: se escribe igual y nunca se borra nada ajeno.
+        if (candado.current === estadoCandado) { estadoCandado.hay = false; if (estadoCandado.diferido) persistir(); }
+      });
+    }
     const alm = almacenLocal();
     const estado = B.estadoAlmacen(alm);
     setAlmacen(estado);
     // Lleno: aún puede haber borradores anteriores que leer. Bloqueado: no.
     ofrecer(estado === 'no_disponible' ? [] : B.leerBorradores(alm, ctx));
-    // Al desmontar o cambiar de contexto: lo que esté en vuelo queda inválido.
-    return () => { nueva(); };
+    // Al desmontar o cambiar de contexto: lo que esté en vuelo queda inválido, ya
+    // no se escribe y se suelta el candado (desde entonces la clave es «abandonada»).
+    return () => {
+      nueva();
+      estadoCandado.listo = false; estadoCandado.hay = true; estadoCandado.diferido = false;
+      if (candado.current === estadoCandado) candado.current = { hay: true, listo: false, diferido: false, soltar: null };
+      estadoCandado.soltar?.();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clave]);
 
@@ -147,6 +218,13 @@ export function useBorradorNotas(ctx: B.ContextoBorrador | null, estudiantes: Fi
       }
       const nadaAqui = !Object.keys(escritas.current).length && !Object.keys(retenidas.current).length
         && !Object.keys(divergentesRef.current).length;
+      // Otra pestaña marcó como absorbida NUESTRA versión actual (al recuperar o
+      // descartar) mientras seguimos abiertos: lo de esta pantalla sigue siendo
+      // nuestro, se vuelve a escribir (nueva versión, que vuelve a ofrecerse).
+      if (decidido.current && !nadaAqui && ultimaFirma.current) {
+        const otro = B.interpretarBorrador(e.newValue, c);
+        if (otro?.absorbidas?.[B.clavePestana(c, idRef.current)] === ultimaFirma.current) persistir();
+      }
       if (!decidido.current || (nadaAqui && !decisionExplicita.current)) {
         // Aún sin decidir aquí (o sin nada escrito aquí): se ofrece lo más
         // reciente, y cualquier recuperación en vuelo queda inválida.
@@ -203,8 +281,8 @@ export function useBorradorNotas(ctx: B.ContextoBorrador | null, estudiantes: Fi
     // Se lee AHORA (no lo que se mostró al ofrecer): incluye lo último de otras pestañas.
     const alm = almacenLocal();
     const bs = B.leerBorradores(alm, c);
-    if (!bs.length) { ofrecer([]); return { ok: false, error: 'El borrador ya no está en este navegador (se guardó o se descartó en otra pestaña).' }; }
     const m = B.combinar(bs);
+    if (!m.claves.length) { ofrecer(bs); return { ok: false, error: 'El borrador ya no está en este navegador (se guardó o se descartó en otra pestaña).' }; }
     const r = B.contrastar(m.unicas, servidor);
     escritas.current = {};
     for (const e of r.aplicables) escritas.current[B.claveCasilla(e.est, e.comp, e.campo)] = e;
@@ -218,21 +296,21 @@ export function useBorradorNotas(ctx: B.ContextoBorrador | null, estudiantes: Fi
     decidido.current = true;
     decisionExplicita.current = true;
     setPendiente(null);
-    // Primero se escribe la copia propia con TODO lo combinado; solo si se pudo,
-    // se borran las claves absorbidas (y solo si no cambiaron desde que se leyeron).
-    // Si no hay espacio, se dejan como están: nada se pierde.
-    if (persistir()) B.borrarClaves(alm, bs.filter(b => b.clave !== B.clavePestana(c, idRef.current)));
+    // Copia propia con TODO lo combinado + marcas de lo absorbido; luego, solo
+    // claves de pestañas cerradas y sin cambios. Sin espacio: no se toca nada.
+    absorber(c, bs);
     opRef.current.agregar(r.aplicables);
     return { ok: true, recuperadas: r.aplicables.length, yaEnServidor: r.yaEnServidor.length,
       conflictos: r.conflictos.length, desaparecidas: r.desaparecidas.length, divergentes: m.divergentes.length };
-  }, [leerServidor, persistir, ofrecer, setConflictos, setDivergentes]);
+  }, [leerServidor, absorber, ofrecer, setConflictos, setDivergentes]);
 
-  /** Descartar los borradores encontrados (no toca el servidor). Una pestaña que
-   *  siga abierta con su propio borrador lo vuelve a escribir. */
+  /** Descartar los borradores encontrados (no toca el servidor). Se marcan como
+   *  absorbidas las versiones leídas; solo se borran las de pestañas cerradas sin
+   *  cambios. Una edición posterior de otra pestaña vuelve a ofrecerse. */
   const descartar = useCallback(() => {
     nueva();
     const c = ctxRef.current;
-    if (c) B.borrarBorrador(almacenLocal(), c);
+    const bs = c ? B.leerBorradores(almacenLocal(), c) : [];
     escritas.current = {};
     retenidas.current = {};
     divergentesRef.current = {};
@@ -242,7 +320,8 @@ export function useBorradorNotas(ctx: B.ContextoBorrador | null, estudiantes: Fi
     decidido.current = true;
     decisionExplicita.current = true;
     setPendiente(null);
-  }, [setConflictos, setDivergentes]);
+    if (c) absorber(c, bs);
+  }, [absorber, setConflictos, setDivergentes]);
 
   /** Antes de guardar: contrasta lo escrito con el servidor. Devuelve qué casillas
    *  se pueden enviar; los conflictos se quedan en pantalla y en el borrador. */
